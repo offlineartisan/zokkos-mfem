@@ -5,20 +5,20 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.mfem_kernels.crate.given use
     diff_base_bwd_yz-given, diff_base_fwd_xy-given, diff_base_z_metric_bwd_x-given,
-    diff_opt_bwd-given, diff_opt_fwd-given, diff_opt_mid-given,
     mass_base_bwd_yz-given, mass_base_fwd_xy-given, mass_base_z_and_bwd_x-given,
-    mass_opt_bwd-given, mass_opt_fwd-given, mass_opt_mid-given,
-    pa_diffusion_3d_q4_base-given, pa_diffusion_3d_q4_opt-given,
-    pa_mass_3d_q4_base-given, pa_mass_3d_q4_opt-given,
-    vec_axpy_f64_base-given, vec_axpy_f64_opt-given,
-    vec_dot_f64_base-given, vec_dot_f64_opt-given
+    mfem_diff_eo_s12-given, mfem_diff_eo_s34-given, mfem_diff_eo_s56-given,
+    mfem_mass_eo_s12-given, mfem_mass_eo_s34-given, mfem_mass_eo_s56-given,
+    pa_diffusion_3d_q4_base-given, pa_diffusion_3d_q4_eo-given,
+    pa_mass_3d_q4_base-given, pa_mass_3d_q4_eo-given,
+    vec_axpy_f64_base-given, vec_axpy_f64_opt-given, vec_dot_f64_opt-given
 from Rattle.mfem_kernels.specs use
-    clane_f64, diff_dqq0, diff_dqq1, diff_dqq2, diff_q3_elem_spec, diff_qdd01, diff_qdd2,
-    diff_qqd0, diff_qqd1, diff_qqd2, diff_qqq0, diff_qqq1, diff_qqq2, dot_combine4_fma,
-    dot_lane16_fma, dot_lane4_fma, dot_seq_f64, dot_tail_nofma, lane_f64, mass_q3_elem_spec,
-    mass_s1, mass_s2, mass_s3, mass_s4, mass_s5, v4_clane
-from RattleIeee.Arithmetic use add, mul
-from RattleIeee.Float use binary64, canonicalize
+    clane_f64, diff_dqq0, diff_dqq1, diff_dqq2, diff_eo_dqq0, diff_eo_dqq1, diff_eo_dqq2,
+    diff_eo_elem_spec, diff_eo_z0, diff_eo_z1, diff_eo_z2, diff_q3_elem_spec, diff_qdd01,
+    diff_qdd2, diff_qqd0, diff_qqd1, diff_qqd2, diff_qqq0, diff_qqq1, diff_qqq2, fir_mac64,
+    hsum4_f64, lane_f64, mass_eo_elem_spec, mass_eo_s2, mass_eo_s4, mass_q3_elem_spec,
+    mass_s1, mass_s2, mass_s3, mass_s4, mass_s5, mfem_dot_combine8_fma, mfem_dot_lane32_fma,
+    mfem_dot_lane4_fma, mfem_dot_tail_nofma, v4_clane
+from RattleIeee.Float use canonicalize
 from native.List use length
 from std.Path use ◌≡◌
 
@@ -229,57 +229,62 @@ pa_mass_3d_q4_base = record {
 }
 
 -- ============================================================================
--- Track 1: PA Mass 3D Q4 (opt)
+-- Track 1: PA Mass 3D Q4 (even-odd opt)
 -- ============================================================================
 
-abbrev pub mass_opt_fwd {𝓁} : mass_opt_fwd-given {𝓁, _}
-mass_opt_fwd = record {
-  mo_fwd_dz = λ now.
+abbrev pub mfem_mass_eo_s12 {𝓁} : mfem_mass_eo_s12-given {𝓁, _}
+mfem_mass_eo_s12 = record {
+  meo_s12_dz = λ now.
       (now.dz ≤ 4)
-      × (length now.dqq.old ≡ 16)
+      × (length now.buf.old ≡ 16)
       × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < now.dz → qy < 4 → qx < 4 →
-          v4_clane now.dqq.old (dz * 4 + qy) qx ≡ mass_s2 now.b.now now.x.now now.args.elem_off dz qy qx);
-  mo_fwd_dz-measure = λ now. 4 - now.dz;
+          v4_clane now.buf.old (dz * 4 + qy) qx
+              ≡ mass_eo_s2 now.b.now now.x.now now.args.elem_off dz qy qx);
+  meo_s12_dz-measure = λ now. 4 - now.dz;
 }
 
-abbrev pub mass_opt_mid {𝓁} : mass_opt_mid-given {𝓁, _}
-mass_opt_mid = record {
-  mo_mid_qz = λ now.
-      (now.qz ≤ 4)
-      × (length now.qdd.old ≡ 16)
-      × ((qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < now.qz → dy < 4 → dx < 4 →
-          v4_clane now.qdd.old (qz * 4 + dy) dx ≡ mass_s5 now.b.now now.d.now now.x.now now.args.elem_off qz dy dx);
-  mo_mid_qz-measure = λ now. 4 - now.qz;
+abbrev pub mfem_mass_eo_s34 {𝓁} : mfem_mass_eo_s34-given {𝓁, _}
+mfem_mass_eo_s34 = record {
+  meo_s34_qy = λ now.
+      (now.qy ≤ 4)
+      × (length now.buf.old ≡ 16)
+      × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < now.qy → qx < 4 →
+          v4_clane now.buf.old (dz * 4 + qy) qx
+              ≡ mass_eo_s4 now.b.now now.d.now now.x.now now.args.elem_off dz qy qx)
+      × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → now.qy ≤ qy → qy < 4 → qx < 4 →
+          v4_clane now.buf.old (dz * 4 + qy) qx
+              ≡ mass_eo_s2 now.b.now now.x.now now.args.elem_off dz qy qx);
+  meo_s34_qy-measure = λ now. 4 - now.qy;
 }
 
-abbrev pub mass_opt_bwd {𝓁} : mass_opt_bwd-given {𝓁, _}
-mass_opt_bwd = record {
-  mo_bwd_dy = λ now.
-      (now.dy ≤ 4)
+abbrev pub mfem_mass_eo_s56 {𝓁} : mfem_mass_eo_s56-given {𝓁, _}
+mfem_mass_eo_s56 = record {
+  meo_s56_dz = λ now.
+      (now.dz ≤ 4)
       × (length now.y.old ≡ length now.args.y.old)
-      × ((dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < 4 → dy < now.dy → dx < 4 →
+      × ((dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < now.dz → dy < 4 → dx < 4 →
           clane_f64 now.y.old (now.args.elem_off + dz * 16 + dy * 4 + dx)
-              ≡ mass_q3_elem_spec now.b.now now.d.now now.x.now now.args.y.old now.args.elem_off dz dy dx)
-      × ((dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < 4 → now.dy ≤ dy → dy < 4 → dx < 4 →
+              ≡ mass_eo_elem_spec now.b.now now.d.now now.x.now now.args.y.old now.args.elem_off dz dy dx)
+      × ((dz : ℕ) → (dy : ℕ) → (dx : ℕ) → now.dz ≤ dz → dz < 4 → dy < 4 → dx < 4 →
           lane_f64 now.y.old (now.args.elem_off + dz * 16 + dy * 4 + dx)
               ≡ lane_f64 now.args.y.old (now.args.elem_off + dz * 16 + dy * 4 + dx))
       × ((idx : ℕ) → idx < now.args.elem_off → lane_f64 now.y.old idx ≡ lane_f64 now.args.y.old idx)
       × ((idx : ℕ) → now.args.elem_off + 64 ≤ idx → idx < length now.args.y.old →
           lane_f64 now.y.old idx ≡ lane_f64 now.args.y.old idx);
-  mo_bwd_dy-measure = λ now. 4 - now.dy;
+  meo_s56_dz-measure = λ now. 4 - now.dz;
 }
 
-abbrev pub pa_mass_3d_q4_opt {𝓁} : pa_mass_3d_q4_opt-given {𝓁, _}
-pa_mass_3d_q4_opt = record {
-  mass_opt_e = λ now.
+abbrev pub pa_mass_3d_q4_eo {𝓁} : pa_mass_3d_q4_eo-given {𝓁, _}
+pa_mass_3d_q4_eo = record {
+  mass_eo_e = λ now.
       (now.e ≤ now.args.ne)
       × (length now.y.old ≡ length now.args.y.old)
       × ((ee : ℕ) → (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → ee < now.e → dz < 4 → dy < 4 → dx < 4 →
           clane_f64 now.y.old (ee * 64 + dz * 16 + dy * 4 + dx)
-              ≡ mass_q3_elem_spec now.b.now now.d.now now.x.now now.args.y.old (ee * 64) dz dy dx)
+              ≡ mass_eo_elem_spec now.b.now now.d.now now.x.now now.args.y.old (ee * 64) dz dy dx)
       × ((idx : ℕ) → now.e * 64 ≤ idx → idx < length now.args.y.old →
           lane_f64 now.y.old idx ≡ lane_f64 now.args.y.old idx);
-  mass_opt_e-measure = λ now. now.args.ne - now.e;
+  mass_eo_e-measure = λ now. now.args.ne - now.e;
 }
 
 -- ============================================================================
@@ -609,94 +614,84 @@ pa_diffusion_3d_q4_base = record {
 }
 
 -- ============================================================================
--- Track 2: PA Diffusion 3D Q4 (opt)
+-- Track 2: PA Diffusion 3D Q4 (even-odd opt)
 -- ============================================================================
 
-abbrev pub diff_opt_fwd {𝓁} : diff_opt_fwd-given {𝓁, _}
-diff_opt_fwd = record {
-  do_fwd_dz = λ now.
+abbrev pub mfem_diff_eo_s12 {𝓁} : mfem_diff_eo_s12-given {𝓁, _}
+mfem_diff_eo_s12 = record {
+  deo_s12_dz = λ now.
       (now.dz ≤ 4)
-      × (length now.dqq0.old ≡ 16)
-      × (length now.dqq1.old ≡ 16)
-      × (length now.dqq2.old ≡ 16)
+      × (length now.buf0.old ≡ 16)
+      × (length now.buf1.old ≡ 16)
+      × (length now.buf2.old ≡ 16)
       × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < now.dz → qy < 4 → qx < 4 →
-          v4_clane now.dqq0.old (dz * 4 + qy) qx ≡ diff_dqq0 now.b.now now.g.now now.x.now now.args.x_off dz qy qx)
+          v4_clane now.buf0.old (dz * 4 + qy) qx
+              ≡ diff_eo_dqq0 now.b.now now.g.now now.x.now now.args.x_off dz qy qx)
       × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < now.dz → qy < 4 → qx < 4 →
-          v4_clane now.dqq1.old (dz * 4 + qy) qx ≡ diff_dqq1 now.b.now now.g.now now.x.now now.args.x_off dz qy qx)
+          v4_clane now.buf1.old (dz * 4 + qy) qx
+              ≡ diff_eo_dqq1 now.b.now now.g.now now.x.now now.args.x_off dz qy qx)
       × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < now.dz → qy < 4 → qx < 4 →
-          v4_clane now.dqq2.old (dz * 4 + qy) qx ≡ diff_dqq2 now.b.now now.x.now now.args.x_off dz qy qx);
-  do_fwd_dz-measure = λ now. 4 - now.dz;
+          v4_clane now.buf2.old (dz * 4 + qy) qx
+              ≡ diff_eo_dqq2 now.b.now now.x.now now.args.x_off dz qy qx);
+  deo_s12_dz-measure = λ now. 4 - now.dz;
 }
 
-abbrev pub diff_opt_mid {𝓁} : diff_opt_mid-given {𝓁, _}
-diff_opt_mid = record {
-  do_mid_qz = λ now.
-      (now.qz ≤ 4)
-      × (length now.qqd0 ≡ 4)
-      × (length now.qqd1 ≡ 4)
-      × (length now.qqd2 ≡ 4)
-      × (length now.qdd01.old ≡ 16)
-      × (length now.qdd2.old ≡ 16)
-      × ((qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < now.qz → dy < 4 → dx < 4 →
-          v4_clane now.qdd01.old (qz * 4 + dy) dx ≡ diff_qdd01 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off qz dy dx)
-      × ((qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < now.qz → dy < 4 → dx < 4 →
-          v4_clane now.qdd2.old (qz * 4 + dy) dx ≡ diff_qdd2 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off qz dy dx);
-  do_mid_qz-measure = λ now. 4 - now.qz;
-  do_mid_qy = λ now.
+abbrev pub mfem_diff_eo_s34 {𝓁} : mfem_diff_eo_s34-given {𝓁, _}
+mfem_diff_eo_s34 = record {
+  deo_s34_qy = λ now.
       (now.qy ≤ 4)
-      × (length now.qqd0 ≡ 4)
-      × (length now.qqd1 ≡ 4)
-      × (length now.qqd2 ≡ 4)
-      × ((qy : ℕ) → (dx : ℕ) → qy < now.qy → dx < 4 →
-          v4_clane now.qqd0 qy dx ≡ diff_qqd0 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off now.qz qy dx)
-      × ((qy : ℕ) → (dx : ℕ) → qy < now.qy → dx < 4 →
-          v4_clane now.qqd1 qy dx ≡ diff_qqd1 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off now.qz qy dx)
-      × ((qy : ℕ) → (dx : ℕ) → qy < now.qy → dx < 4 →
-          v4_clane now.qqd2 qy dx ≡ diff_qqd2 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off now.qz qy dx);
-  do_mid_qy-measure = λ now. 4 - now.qy;
-  do_mid_dy = λ now.
-      (now.dy ≤ 4)
-      × (length now.qdd01.old ≡ 16)
-      × (length now.qdd2.old ≡ 16)
-      × ((qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < now.qz → dy < 4 → dx < 4 →
-          v4_clane now.qdd01.old (qz * 4 + dy) dx ≡ diff_qdd01 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off qz dy dx)
-      × ((dy : ℕ) → (dx : ℕ) → dy < now.dy → dx < 4 →
-          v4_clane now.qdd01.old (now.qz * 4 + dy) dx ≡ diff_qdd01 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off now.qz dy dx)
-      × ((qz : ℕ) → (dy : ℕ) → (dx : ℕ) → qz < now.qz → dy < 4 → dx < 4 →
-          v4_clane now.qdd2.old (qz * 4 + dy) dx ≡ diff_qdd2 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off qz dy dx)
-      × ((dy : ℕ) → (dx : ℕ) → dy < now.dy → dx < 4 →
-          v4_clane now.qdd2.old (now.qz * 4 + dy) dx ≡ diff_qdd2 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off now.qz dy dx);
-  do_mid_dy-measure = λ now. 4 - now.dy;
+      × (length now.buf0.old ≡ 16)
+      × (length now.buf1.old ≡ 16)
+      × (length now.buf2.old ≡ 16)
+      × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < now.qy → qx < 4 →
+          v4_clane now.buf0.old (dz * 4 + qy) qx
+              ≡ diff_eo_z0 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off dz qy qx)
+      × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → now.qy ≤ qy → qy < 4 → qx < 4 →
+          v4_clane now.buf0.old (dz * 4 + qy) qx
+              ≡ diff_eo_dqq0 now.b.now now.g.now now.x.now now.args.x_off dz qy qx)
+      × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < now.qy → qx < 4 →
+          v4_clane now.buf1.old (dz * 4 + qy) qx
+              ≡ diff_eo_z1 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off dz qy qx)
+      × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → now.qy ≤ qy → qy < 4 → qx < 4 →
+          v4_clane now.buf1.old (dz * 4 + qy) qx
+              ≡ diff_eo_dqq1 now.b.now now.g.now now.x.now now.args.x_off dz qy qx)
+      × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → qy < now.qy → qx < 4 →
+          v4_clane now.buf2.old (dz * 4 + qy) qx
+              ≡ diff_eo_z2 now.b.now now.g.now now.d.now now.x.now now.args.x_off now.args.d_off dz qy qx)
+      × ((dz : ℕ) → (qy : ℕ) → (qx : ℕ) → dz < 4 → now.qy ≤ qy → qy < 4 → qx < 4 →
+          v4_clane now.buf2.old (dz * 4 + qy) qx
+              ≡ diff_eo_dqq2 now.b.now now.x.now now.args.x_off dz qy qx);
+  deo_s34_qy-measure = λ now. 4 - now.qy;
 }
 
-abbrev pub diff_opt_bwd {𝓁} : diff_opt_bwd-given {𝓁, _}
-diff_opt_bwd = record {
-  do_bwd_dy = λ now.
-      (now.dy ≤ 4)
+abbrev pub mfem_diff_eo_s56 {𝓁} : mfem_diff_eo_s56-given {𝓁, _}
+mfem_diff_eo_s56 = record {
+  deo_s56_dz = λ now.
+      (now.dz ≤ 4)
       × (length now.y.old ≡ length now.args.y.old)
-      × ((dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < 4 → dy < now.dy → dx < 4 →
+      × ((dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < now.dz → dy < 4 → dx < 4 →
           clane_f64 now.y.old (now.args.x_off + dz * 16 + dy * 4 + dx)
-              ≡ diff_q3_elem_spec now.b.now now.g.now now.d.now now.x.now now.args.y.old now.args.x_off now.args.d_off dz dy dx)
-      × ((dz : ℕ) → (dy : ℕ) → (dx : ℕ) → dz < 4 → now.dy ≤ dy → dy < 4 → dx < 4 →
+              ≡ diff_eo_elem_spec now.b.now now.g.now now.d.now now.x.now now.args.y.old now.args.x_off now.args.d_off dz dy dx)
+      × ((dz : ℕ) → (dy : ℕ) → (dx : ℕ) → now.dz ≤ dz → dz < 4 → dy < 4 → dx < 4 →
           lane_f64 now.y.old (now.args.x_off + dz * 16 + dy * 4 + dx)
               ≡ lane_f64 now.args.y.old (now.args.x_off + dz * 16 + dy * 4 + dx))
       × ((idx : ℕ) → idx < now.args.x_off → lane_f64 now.y.old idx ≡ lane_f64 now.args.y.old idx)
       × ((idx : ℕ) → now.args.x_off + 64 ≤ idx → idx < length now.args.y.old →
           lane_f64 now.y.old idx ≡ lane_f64 now.args.y.old idx);
-  do_bwd_dy-measure = λ now. 4 - now.dy;
+  deo_s56_dz-measure = λ now. 4 - now.dz;
 }
 
-abbrev pub pa_diffusion_3d_q4_opt {𝓁} : pa_diffusion_3d_q4_opt-given {𝓁, _}
-pa_diffusion_3d_q4_opt = record {
-  diff_opt_e = λ now.
+abbrev pub pa_diffusion_3d_q4_eo {𝓁} : pa_diffusion_3d_q4_eo-given {𝓁, _}
+pa_diffusion_3d_q4_eo = record {
+  diff_eo_e = λ now.
       (now.e ≤ now.args.ne)
       × (length now.y.old ≡ length now.args.y.old)
       × ((ee : ℕ) → (dz : ℕ) → (dy : ℕ) → (dx : ℕ) → ee < now.e → dz < 4 → dy < 4 → dx < 4 →
           clane_f64 now.y.old (ee * 64 + dz * 16 + dy * 4 + dx)
-              ≡ diff_q3_elem_spec now.b.now now.g.now now.d.now now.x.now now.args.y.old (ee * 64) (ee * 384) dz dy dx)
+              ≡ diff_eo_elem_spec now.b.now now.g.now now.d.now now.x.now now.args.y.old (ee * 64) (ee * 384) dz dy dx)
       × ((idx : ℕ) → now.e * 64 ≤ idx → idx < length now.args.y.old →
           lane_f64 now.y.old idx ≡ lane_f64 now.args.y.old idx);
-  diff_opt_e-measure = λ now. now.args.ne - now.e;
+  diff_eo_e-measure = λ now. now.args.ne - now.e;
 }
 
 -- ============================================================================
@@ -710,7 +705,7 @@ vec_axpy_f64_base = record {
       × (length now.y.old ≡ now.n)
       × ((k : ℕ) → k < now.i →
           clane_f64 now.y.old k
-          ≡ add binary64 (lane_f64 now.args.y.old k) (mul binary64 now.args.alpha (lane_f64 now.args.x.now k)))
+          ≡ fir_mac64 (lane_f64 now.args.y.old k) now.args.alpha (lane_f64 now.args.x.now k))
       × ((k : ℕ) → now.i ≤ k → k < now.n →
           lane_f64 now.y.old k ≡ lane_f64 now.args.y.old k);
   axpy_base-measure = λ now. now.n - now.i;
@@ -718,12 +713,21 @@ vec_axpy_f64_base = record {
 
 abbrev pub vec_axpy_f64_opt {𝓁} : vec_axpy_f64_opt-given {𝓁, _}
 vec_axpy_f64_opt = record {
+  axpy_opt_u4 = λ now.
+      (now.i ≤ now.n)
+      × (length now.y.old ≡ now.n)
+      × ((k : ℕ) → k < now.i →
+          clane_f64 now.y.old k
+          ≡ fir_mac64 (lane_f64 now.args.y.old k) now.args.alpha (lane_f64 now.args.x.now k))
+      × ((k : ℕ) → now.i ≤ k → k < now.n →
+          lane_f64 now.y.old k ≡ lane_f64 now.args.y.old k);
+  axpy_opt_u4-measure = λ now. now.n - now.i;
   axpy_opt_main = λ now.
       (now.i ≤ now.n)
       × (length now.y.old ≡ now.n)
       × ((k : ℕ) → k < now.i →
           clane_f64 now.y.old k
-          ≡ add binary64 (lane_f64 now.args.y.old k) (mul binary64 now.args.alpha (lane_f64 now.args.x.now k)))
+          ≡ fir_mac64 (lane_f64 now.args.y.old k) now.args.alpha (lane_f64 now.args.x.now k))
       × ((k : ℕ) → now.i ≤ k → k < now.n →
           lane_f64 now.y.old k ≡ lane_f64 now.args.y.old k);
   axpy_opt_main-measure = λ now. now.n - now.i;
@@ -732,52 +736,47 @@ vec_axpy_f64_opt = record {
       × (length now.y.old ≡ now.n)
       × ((k : ℕ) → k < now.i →
           clane_f64 now.y.old k
-          ≡ add binary64 (lane_f64 now.args.y.old k) (mul binary64 now.args.alpha (lane_f64 now.args.x.now k)))
+          ≡ fir_mac64 (lane_f64 now.args.y.old k) now.args.alpha (lane_f64 now.args.x.now k))
       × ((k : ℕ) → now.i ≤ k → k < now.n →
           lane_f64 now.y.old k ≡ lane_f64 now.args.y.old k);
   axpy_opt_tail-measure = λ now. now.n - now.i;
 }
 
-abbrev pub vec_dot_f64_base {𝓁} : vec_dot_f64_base-given {𝓁, _}
-vec_dot_f64_base = record {
-  dot_base = λ now.
-      (now.i ≤ now.n)
-      × (canonicalize now.acc ≡ dot_seq_f64 now.x.now now.y.now now.i);
-  dot_base-measure = λ now. now.n - now.i;
-}
-
 abbrev pub vec_dot_f64_opt {𝓁} : vec_dot_f64_opt-given {𝓁, _}
 vec_dot_f64_opt = record {
-  dot_opt_unroll = λ now.
+  dot_opt_u8 = λ now.
       (now.i ≤ now.n)
-      × ((now.i / 16) * 16 ≡ now.i)
-      × ((l : ℕ) → l < 4 → clane_f64 now.acc0 l ≡ dot_lane16_fma now.x.now now.y.now 0 l (now.i / 16))
-      × ((l : ℕ) → l < 4 → clane_f64 now.acc1 l ≡ dot_lane16_fma now.x.now now.y.now 4 l (now.i / 16))
-      × ((l : ℕ) → l < 4 → clane_f64 now.acc2 l ≡ dot_lane16_fma now.x.now now.y.now 8 l (now.i / 16))
-      × ((l : ℕ) → l < 4 → clane_f64 now.acc3 l ≡ dot_lane16_fma now.x.now now.y.now 12 l (now.i / 16));
-  dot_opt_unroll-measure = λ now. now.n - now.i;
+      × ((now.i / 32) * 32 ≡ now.i)
+      × ((l : ℕ) → l < 4 → clane_f64 now.acc0 l ≡ mfem_dot_lane32_fma now.x.now now.y.now 0 l (now.i / 32))
+      × ((l : ℕ) → l < 4 → clane_f64 now.acc1 l ≡ mfem_dot_lane32_fma now.x.now now.y.now 4 l (now.i / 32))
+      × ((l : ℕ) → l < 4 → clane_f64 now.acc2 l ≡ mfem_dot_lane32_fma now.x.now now.y.now 8 l (now.i / 32))
+      × ((l : ℕ) → l < 4 → clane_f64 now.acc3 l ≡ mfem_dot_lane32_fma now.x.now now.y.now 12 l (now.i / 32))
+      × ((l : ℕ) → l < 4 → clane_f64 now.acc4 l ≡ mfem_dot_lane32_fma now.x.now now.y.now 16 l (now.i / 32))
+      × ((l : ℕ) → l < 4 → clane_f64 now.acc5 l ≡ mfem_dot_lane32_fma now.x.now now.y.now 20 l (now.i / 32))
+      × ((l : ℕ) → l < 4 → clane_f64 now.acc6 l ≡ mfem_dot_lane32_fma now.x.now now.y.now 24 l (now.i / 32))
+      × ((l : ℕ) → l < 4 → clane_f64 now.acc7 l ≡ mfem_dot_lane32_fma now.x.now now.y.now 28 l (now.i / 32));
+  dot_opt_u8-measure = λ now. now.n - now.i;
   dot_opt_main = λ now.
-      let b16 = now.n / 16 in
-      let lim16 = b16 * 16 in
-      (lim16 ≤ now.i)
+      let b32 = now.n / 32 in
+      let lim32 = b32 * 32 in
+      (lim32 ≤ now.i)
       × (now.i ≤ now.n)
-      × (((now.i - lim16) / 4) * 4 ≡ now.i - lim16)
+      × (((now.i - lim32) / 4) * 4 ≡ now.i - lim32)
       × ((l : ℕ) → l < 4 →
           clane_f64 now.acc l
-              ≡ dot_lane4_fma now.x.now now.y.now (dot_combine4_fma now.x.now now.y.now b16 l) lim16 l ((now.i - lim16) / 4));
+              ≡ mfem_dot_lane4_fma now.x.now now.y.now (mfem_dot_combine8_fma now.x.now now.y.now b32 l) lim32 l ((now.i - lim32) / 4));
   dot_opt_main-measure = λ now. now.n - now.i;
   dot_opt_tail = λ now.
-      let b16 = now.n / 16 in
-      let lim16 = b16 * 16 in
-      let b4 = (now.n - lim16) / 4 in
-      let lim4 = lim16 + b4 * 4 in
-      let a0 = dot_lane4_fma now.x.now now.y.now (dot_combine4_fma now.x.now now.y.now b16 0) lim16 0 b4 in
-      let a1 = dot_lane4_fma now.x.now now.y.now (dot_combine4_fma now.x.now now.y.now b16 1) lim16 1 b4 in
-      let a2 = dot_lane4_fma now.x.now now.y.now (dot_combine4_fma now.x.now now.y.now b16 2) lim16 2 b4 in
-      let a3 = dot_lane4_fma now.x.now now.y.now (dot_combine4_fma now.x.now now.y.now b16 3) lim16 3 b4 in
-      let hsum = add binary64 (add binary64 a0 a1) (add binary64 a2 a3) in
+      let b32 = now.n / 32 in
+      let lim32 = b32 * 32 in
+      let b4 = (now.n - lim32) / 4 in
+      let lim4 = lim32 + b4 * 4 in
+      let a0 = mfem_dot_lane4_fma now.x.now now.y.now (mfem_dot_combine8_fma now.x.now now.y.now b32 0) lim32 0 b4 in
+      let a1 = mfem_dot_lane4_fma now.x.now now.y.now (mfem_dot_combine8_fma now.x.now now.y.now b32 1) lim32 1 b4 in
+      let a2 = mfem_dot_lane4_fma now.x.now now.y.now (mfem_dot_combine8_fma now.x.now now.y.now b32 2) lim32 2 b4 in
+      let a3 = mfem_dot_lane4_fma now.x.now now.y.now (mfem_dot_combine8_fma now.x.now now.y.now b32 3) lim32 3 b4 in
       (lim4 ≤ now.i)
       × (now.i ≤ now.n)
-      × (canonicalize now.sum ≡ dot_tail_nofma now.x.now now.y.now hsum lim4 (now.i - lim4));
+      × (canonicalize now.sum ≡ mfem_dot_tail_nofma now.x.now now.y.now (hsum4_f64 a0 a1 a2 a3) lim4 (now.i - lim4));
   dot_opt_tail-measure = λ now. now.n - now.i;
 }

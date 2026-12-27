@@ -22,8 +22,8 @@ if [ -f "$ROOT/oracle/gen_oracle.cpp" ] && [ -f "$ROOT/oracle/SHA256SUMS.txt" ];
   fi
 fi
 
-bazel test --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" --nocache_test_results //mfem_kernels:all
-bazel build --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" //:mfem_bridge //:libmfem_rattle.so
+bazel test --jobs=4 --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" --nocache_test_results @rattle_dsp_proofs//dsp_core:dsp_core_test //mfem_kernels:all
+bazel build --jobs=4 --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" //:mfem_bridge //:libmfem_rattle.so
 mkdir -p build
 cp -f bazel-bin/libmfem_rattle.so build/libmfem_rattle.so
 
@@ -38,6 +38,13 @@ dup_out="$(python3 "$RATTLE_DSP/docs/dsp/tools/dup_scan.py" --min 2 --extra "$RO
 if printf '%s\n' "$dup_out" | grep -q "DUPLICATE"; then
   printf '%s\n' "$dup_out" | grep "DUPLICATE" >&2
   exit 1
+fi
+if [ -d "$RATTLE_DSP/proofs/linalg_hpc/dealii" ]; then
+  dup_pair="$(python3 "$RATTLE_DSP/docs/dsp/tools/dup_scan.py" --min 2 --extra "$RATTLE_DSP/proofs/linalg_hpc/dealii" --extra "$ROOT")"
+  if printf '%s\n' "$dup_pair" | grep -q "DUPLICATE"; then
+    printf '%s\n' "$dup_pair" | grep "DUPLICATE" >&2
+    exit 1
+  fi
 fi
 
 export_cnt="$(nm -D --defined-only build/libmfem_rattle.so | grep -c ' T mfem_rattle_')"

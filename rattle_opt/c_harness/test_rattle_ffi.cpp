@@ -247,6 +247,43 @@ int main(int argc, char** argv) {
   check("pa_diffusion_3d_q4 opt  vs ref", d_or.max_rel <= 1e-13);
   check("pa_diffusion_3d_q4 base vs opt", d_bo.max_rel <= 1e-13);
 
+  // Non-symmetric basis fallback parity (opt must take exact general path: 0 ULP vs base)
+  {
+    std::vector<double> asym_B = mass_B;
+    asym_B[0] += 0.125;  // break centrosymmetry B(3-q,3-d) == B(q,d)
+    std::vector<double> asym_G = diff_G;
+    asym_G[1] += 0.125;  // break anti-centrosymmetry G(3-q,3-d) == -G(q,d)
+    const size_t ne_sub = std::min<size_t>(ne_mass, 4);
+    const size_t n_sub = ne_sub * kDofE;
+    std::vector<double> mb(mass_Y0.begin(), mass_Y0.begin() + static_cast<std::ptrdiff_t>(n_sub));
+    std::vector<double> mo = mb;
+    mfem_rattle_pa_mass_3d_q4_base(asym_B.data(), asym_B.size(),
+                                   mass_D.data(), n_sub,
+                                   mass_X.data(), n_sub,
+                                   mb.data(), n_sub, ne_sub);
+    mfem_rattle_pa_mass_3d_q4_opt(asym_B.data(), asym_B.size(),
+                                  mass_D.data(), n_sub,
+                                  mass_X.data(), n_sub,
+                                  mo.data(), n_sub, ne_sub);
+    const DiffStats ms = compare_vecs(mb, mo);
+    check("pa_mass_3d_q4 asym fallback 0-ULP", ms.max_ulp == 0);
+
+    std::vector<double> db(diff_Y0.begin(), diff_Y0.begin() + static_cast<std::ptrdiff_t>(n_sub));
+    std::vector<double> d_o = db;
+    mfem_rattle_pa_diffusion_3d_q4_base(asym_B.data(), asym_B.size(),
+                                        asym_G.data(), asym_G.size(),
+                                        diff_D.data(), n_sub * kSymmDim,
+                                        diff_X.data(), n_sub,
+                                        db.data(), n_sub, ne_sub);
+    mfem_rattle_pa_diffusion_3d_q4_opt(asym_B.data(), asym_B.size(),
+                                       asym_G.data(), asym_G.size(),
+                                       diff_D.data(), n_sub * kSymmDim,
+                                       diff_X.data(), n_sub,
+                                       d_o.data(), n_sub, ne_sub);
+    const DiffStats ds = compare_vecs(db, d_o);
+    check("pa_diff_3d_q4 asym fallback 0-ULP", ds.max_ulp == 0);
+  }
+
   // Track 3: Vector axpy & dot
   std::vector<double> axpy_base = vec_y0, axpy_opt = vec_y0;
   mfem_rattle_vec_axpy_f64_base(alpha, vec_x.data(), vec_n, axpy_base.data(), vec_n);

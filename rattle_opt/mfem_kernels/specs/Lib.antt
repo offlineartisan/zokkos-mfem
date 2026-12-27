@@ -1,30 +1,42 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Formal specifications for `mfem_kernels`:
 --   1. 3D Q3 (D1D=4, Q1D=4) Partial Assembly Mass (`pa_mass_3d_q4_{base,opt}`)
+--      with runtime-checked centrosymmetric even-odd factorization (8 muls/line)
 --   2. 3D Q3 (D1D=4, Q1D=4) Partial Assembly Diffusion (`pa_diffusion_3d_q4_{base,opt}`)
---   3. Vector AXPY (`vec_axpy_f64_{base,opt}`) & Dot Product (`vec_dot_f64_{base,opt}`)
---   4. Exact rational (ℚ) algebraic specs for symmetric 3x3 bilinear form & 4-way dot
+--      with runtime-checked centrosymmetric B + anti-centrosymmetric G factorization
+--      and fused Y-bwd/X-bwd contraction
+--   3. Vector AXPY (`vec_axpy_f64_{base,opt}`, 4x unrolled AVX2, 0 ULP bit-exact)
+--      & Vector Dot Product (`vec_dot_f64_{base,opt}`, 8x f64x4 FMA unrolled)
+--   4. Exact rational (ℚ) algebraic specs for centrosymmetric B, anti-centrosymmetric G,
+--      symmetric 3x3 metric bilinear form, Y-bwd merge, and 32-wide dot equivalence.
 --
--- Reuses `lane_f64` and `clane_f64` from `@rattle_dsp_proofs//dsp_core` with zero duplication.
+-- Reuses `@rattle_dsp_proofs//dsp_core` primitives and specs with zero duplication.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
-pub from Rattle.dsp_core.specs.Dot use dot_lane4_q, dot_seq_q
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+pub from Rattle.dsp_core.specs.Dot use
+    dot3_fma64, dot4_fma64, dot_lane4_q, dot_seq64, dot_seq_q, dot_tail_q,
+    fir_mac64, fir_mac_fma64, hsum4_f64
 pub from Rattle.dsp_core.specs.Lanes use clane_f64, lane_f64, zero64
-from RattleIeee.Arithmetic use add, mul, mul_add
-pub from RattleIeee.Float use Float, binary64, canonicalize
+pub from Rattle.dsp_core.specs.R2cFft use q_half
+from RattleIeee.Arithmetic use add, mul, mul_add, sub
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use lt
+pub from RattleIeee.Float use Float, binary64, canonicalize, with_sign
 from native.List use get_or
-from reals.Rational.Rat use ℚ, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌
+from reals.Rational.Rat use neg as negℚ, ℚ, 𝟘, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌
+from std.Bool use Bool, cond, false, ◌&&◌
 from std.List use List, []
+from std.Path use ◌≡◌
 
--- IEEE-754 binary64 primitive 4-term FMA linear combination
+-- IEEE-754 binary64 constants used by MFEM even-odd factorization & symmetry checks
+abbrev pub mfem_half64 : Float
+mfem_half64 = of_bits binary64 0x3fe0000000000000
 
-abbrev pub lin4_spec :
-    Float → Float → Float → Float → Float → Float → Float → Float → Float
-lin4_spec a0 b0 a1 b1 a2 b2 a3 b3 =
-    mul_add binary64 a3 b3
-        (mul_add binary64 a2 b2
-            (mul_add binary64 a1 b1
-                (mul binary64 a0 b0)))
+abbrev pub mfem_one64 : Float
+mfem_one64 = of_bits binary64 0x3ff0000000000000
+
+abbrev pub mfem_tol64 : Float
+mfem_tol64 = of_bits binary64 0x3d719799812dea11
 
 -- Column-major 4x4 basis/gradient matrix entry: B(q, d) = b[d * 4 + q]
 abbrev pub b_at : List Float → ℕ → ℕ → Float
@@ -38,59 +50,203 @@ abbrev pub v4_clane : List (List Float) → ℕ → ℕ → Float
 v4_clane xs i l = clane_f64 (get_or xs i []) l
 
 -- ============================================================================
--- 1. 3D Q3 Partial Assembly Mass (6-stage sum factorization + y_old accum)
+-- 0. Runtime Centrosymmetry / Anti-Centrosymmetry Predicates (Column-Major 4x4)
+--    In column-major 4x4, (3 - d) * 4 + (3 - q) = 15 - (d * 4 + q).
+-- ============================================================================
+
+abbrev pub mfem_pair_sym_spec : List Float → ℕ → Bool
+mfem_pair_sym_spec b i =
+    let a = lane_f64 b i in
+    let c = lane_f64 b (15 - i) in
+    lt (with_sign false (sub binary64 a c))
+       (mul binary64 mfem_tol64
+           (add binary64 mfem_one64
+               (add binary64 (with_sign false a) (with_sign false c))))
+
+abbrev pub mfem_pair_antisym_spec : List Float → ℕ → Bool
+mfem_pair_antisym_spec g i =
+    let a = lane_f64 g i in
+    let c = lane_f64 g (15 - i) in
+    lt (with_sign false (add binary64 a c))
+       (mul binary64 mfem_tol64
+           (add binary64 mfem_one64
+               (add binary64 (with_sign false a) (with_sign false c))))
+
+abbrev pub mfem_is_centrosym4_spec : List Float → Bool
+mfem_is_centrosym4_spec b =
+    mfem_pair_sym_spec b 0
+    && mfem_pair_sym_spec b 1
+    && mfem_pair_sym_spec b 2
+    && mfem_pair_sym_spec b 3
+    && mfem_pair_sym_spec b 4
+    && mfem_pair_sym_spec b 5
+    && mfem_pair_sym_spec b 6
+    && mfem_pair_sym_spec b 7
+
+abbrev pub mfem_is_anticentrosym4_spec : List Float → Bool
+mfem_is_anticentrosym4_spec g =
+    mfem_pair_antisym_spec g 0
+    && mfem_pair_antisym_spec g 1
+    && mfem_pair_antisym_spec g 2
+    && mfem_pair_antisym_spec g 3
+    && mfem_pair_antisym_spec g 4
+    && mfem_pair_antisym_spec g 5
+    && mfem_pair_antisym_spec g 6
+    && mfem_pair_antisym_spec g 7
+
+-- ============================================================================
+-- 1. Even-Odd Column-Major 4x4 Contractions (IEEE-754 binary64)
+-- ============================================================================
+
+abbrev pub mfem_eo_fe : List Float → ℕ → ℕ → Float
+mfem_eo_fe b r c = mul binary64 mfem_half64 (add binary64 (b_at b r c) (b_at b r (3 - c)))
+
+abbrev pub mfem_eo_fo : List Float → ℕ → ℕ → Float
+mfem_eo_fo b r c = mul binary64 mfem_half64 (sub binary64 (b_at b r c) (b_at b r (3 - c)))
+
+abbrev pub mfem_eo_te : List Float → ℕ → ℕ → Float
+mfem_eo_te b r c = mul binary64 mfem_half64 (add binary64 (b_at b c r) (b_at b (3 - c) r))
+
+abbrev pub mfem_eo_to : List Float → ℕ → ℕ → Float
+mfem_eo_to b r c = mul binary64 mfem_half64 (sub binary64 (b_at b c r) (b_at b (3 - c) r))
+
+abbrev pub MfemEoFwdVecs :
+    List Float →
+    List Float → List Float → List Float → List Float →
+    List Float → List Float → List Float → List Float → Type 0
+MfemEoFwdVecs b e00 e01 e10 e11 o00 o01 o10 o11 =
+    ((l : ℕ) → l < 4 → clane_f64 e00 l ≡ mfem_eo_fe b 0 0)
+    × ((l : ℕ) → l < 4 → clane_f64 e01 l ≡ mfem_eo_fe b 0 1)
+    × ((l : ℕ) → l < 4 → clane_f64 e10 l ≡ mfem_eo_fe b 1 0)
+    × ((l : ℕ) → l < 4 → clane_f64 e11 l ≡ mfem_eo_fe b 1 1)
+    × ((l : ℕ) → l < 4 → clane_f64 o00 l ≡ mfem_eo_fo b 0 0)
+    × ((l : ℕ) → l < 4 → clane_f64 o01 l ≡ mfem_eo_fo b 0 1)
+    × ((l : ℕ) → l < 4 → clane_f64 o10 l ≡ mfem_eo_fo b 1 0)
+    × ((l : ℕ) → l < 4 → clane_f64 o11 l ≡ mfem_eo_fo b 1 1)
+
+abbrev pub MfemEoTrVecs :
+    List Float →
+    List Float → List Float → List Float → List Float →
+    List Float → List Float → List Float → List Float → Type 0
+MfemEoTrVecs b e00 e01 e10 e11 o00 o01 o10 o11 =
+    ((l : ℕ) → l < 4 → clane_f64 e00 l ≡ mfem_eo_te b 0 0)
+    × ((l : ℕ) → l < 4 → clane_f64 e01 l ≡ mfem_eo_te b 0 1)
+    × ((l : ℕ) → l < 4 → clane_f64 e10 l ≡ mfem_eo_te b 1 0)
+    × ((l : ℕ) → l < 4 → clane_f64 e11 l ≡ mfem_eo_te b 1 1)
+    × ((l : ℕ) → l < 4 → clane_f64 o00 l ≡ mfem_eo_to b 0 0)
+    × ((l : ℕ) → l < 4 → clane_f64 o01 l ≡ mfem_eo_to b 0 1)
+    × ((l : ℕ) → l < 4 → clane_f64 o10 l ≡ mfem_eo_to b 1 0)
+    × ((l : ℕ) → l < 4 → clane_f64 o11 l ≡ mfem_eo_to b 1 1)
+
+abbrev pub mfem_eo_ye : Float → Float → Float → Float → Float → Float → Float
+mfem_eo_ye se0 se1 x0 x1 x2 x3 =
+    mul_add binary64 se1 (add binary64 x1 x2) (mul binary64 se0 (add binary64 x0 x3))
+
+abbrev pub mfem_eo_yo : Float → Float → Float → Float → Float → Float → Float
+mfem_eo_yo so0 so1 x0 x1 x2 x3 =
+    mul_add binary64 so1 (sub binary64 x1 x2) (mul binary64 so0 (sub binary64 x0 x3))
+
+unfoldable pub mfem_eo_sym_spec :
+    Float → Float → Float → Float → Float → Float → Float → Float →
+    Float → Float → Float → Float → ℕ → Float
+mfem_eo_sym_spec e00 e01 _ _ o00 o01 _ _ x0 x1 x2 x3 zero =
+    add binary64 (mfem_eo_ye e00 e01 x0 x1 x2 x3) (mfem_eo_yo o00 o01 x0 x1 x2 x3)
+mfem_eo_sym_spec _ _ e10 e11 _ _ o10 o11 x0 x1 x2 x3 (suc zero) =
+    add binary64 (mfem_eo_ye e10 e11 x0 x1 x2 x3) (mfem_eo_yo o10 o11 x0 x1 x2 x3)
+mfem_eo_sym_spec _ _ e10 e11 _ _ o10 o11 x0 x1 x2 x3 (suc (suc zero)) =
+    sub binary64 (mfem_eo_ye e10 e11 x0 x1 x2 x3) (mfem_eo_yo o10 o11 x0 x1 x2 x3)
+mfem_eo_sym_spec e00 e01 _ _ o00 o01 _ _ x0 x1 x2 x3 (suc (suc (suc zero))) =
+    sub binary64 (mfem_eo_ye e00 e01 x0 x1 x2 x3) (mfem_eo_yo o00 o01 x0 x1 x2 x3)
+mfem_eo_sym_spec _ _ _ _ _ _ _ _ _ _ _ _ _ = canonicalize zero64
+
+unfoldable pub mfem_eo_anti_spec :
+    Float → Float → Float → Float → Float → Float → Float → Float →
+    Float → Float → Float → Float → ℕ → Float
+mfem_eo_anti_spec e00 e01 _ _ o00 o01 _ _ x0 x1 x2 x3 zero =
+    add binary64 (mfem_eo_ye e00 e01 x0 x1 x2 x3) (mfem_eo_yo o00 o01 x0 x1 x2 x3)
+mfem_eo_anti_spec _ _ e10 e11 _ _ o10 o11 x0 x1 x2 x3 (suc zero) =
+    add binary64 (mfem_eo_ye e10 e11 x0 x1 x2 x3) (mfem_eo_yo o10 o11 x0 x1 x2 x3)
+mfem_eo_anti_spec _ _ e10 e11 _ _ o10 o11 x0 x1 x2 x3 (suc (suc zero)) =
+    sub binary64 (mfem_eo_yo o10 o11 x0 x1 x2 x3) (mfem_eo_ye e10 e11 x0 x1 x2 x3)
+mfem_eo_anti_spec e00 e01 _ _ o00 o01 _ _ x0 x1 x2 x3 (suc (suc (suc zero))) =
+    sub binary64 (mfem_eo_yo o00 o01 x0 x1 x2 x3) (mfem_eo_ye e00 e01 x0 x1 x2 x3)
+mfem_eo_anti_spec _ _ _ _ _ _ _ _ _ _ _ _ _ = canonicalize zero64
+
+abbrev pub mfem_eo_sym_fwd : List Float → Float → Float → Float → Float → ℕ → Float
+mfem_eo_sym_fwd b x0 x1 x2 x3 q =
+    mfem_eo_sym_spec
+        (mfem_eo_fe b 0 0) (mfem_eo_fe b 0 1) (mfem_eo_fe b 1 0) (mfem_eo_fe b 1 1)
+        (mfem_eo_fo b 0 0) (mfem_eo_fo b 0 1) (mfem_eo_fo b 1 0) (mfem_eo_fo b 1 1)
+        x0 x1 x2 x3 q
+
+abbrev pub mfem_eo_sym_tr : List Float → Float → Float → Float → Float → ℕ → Float
+mfem_eo_sym_tr b x0 x1 x2 x3 q =
+    mfem_eo_sym_spec
+        (mfem_eo_te b 0 0) (mfem_eo_te b 0 1) (mfem_eo_te b 1 0) (mfem_eo_te b 1 1)
+        (mfem_eo_to b 0 0) (mfem_eo_to b 0 1) (mfem_eo_to b 1 0) (mfem_eo_to b 1 1)
+        x0 x1 x2 x3 q
+
+abbrev pub mfem_eo_anti_fwd : List Float → Float → Float → Float → Float → ℕ → Float
+mfem_eo_anti_fwd g x0 x1 x2 x3 q =
+    mfem_eo_anti_spec
+        (mfem_eo_fe g 0 0) (mfem_eo_fe g 0 1) (mfem_eo_fe g 1 0) (mfem_eo_fe g 1 1)
+        (mfem_eo_fo g 0 0) (mfem_eo_fo g 0 1) (mfem_eo_fo g 1 0) (mfem_eo_fo g 1 1)
+        x0 x1 x2 x3 q
+
+abbrev pub mfem_eo_anti_tr : List Float → Float → Float → Float → Float → ℕ → Float
+mfem_eo_anti_tr g x0 x1 x2 x3 q =
+    mfem_eo_anti_spec
+        (mfem_eo_te g 0 0) (mfem_eo_te g 0 1) (mfem_eo_te g 1 0) (mfem_eo_te g 1 1)
+        (mfem_eo_to g 0 0) (mfem_eo_to g 0 1) (mfem_eo_to g 1 0) (mfem_eo_to g 1 1)
+        x0 x1 x2 x3 q
+
+-- ============================================================================
+-- 2. Track 1: 3D Q3 Partial Assembly Mass (general `base` + even-odd `opt`)
 -- ============================================================================
 
 abbrev pub mass_s1 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 mass_s1 b x elem_off dz dy qx =
     let off = elem_off + dz * 16 + dy * 4 in
-    lin4_spec
-        (lane_f64 x off) (b_at b qx 0)
-        (lane_f64 x (off + 1)) (b_at b qx 1)
-        (lane_f64 x (off + 2)) (b_at b qx 2)
-        (lane_f64 x (off + 3)) (b_at b qx 3)
+    dot4_fma64
+        (lane_f64 x off) (lane_f64 x (off + 1)) (lane_f64 x (off + 2)) (lane_f64 x (off + 3))
+        (b_at b qx 0) (b_at b qx 1) (b_at b qx 2) (b_at b qx 3)
 
 abbrev pub mass_s2 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 mass_s2 b x elem_off dz qy qx =
-    lin4_spec
-        (b_at b qy 0) (mass_s1 b x elem_off dz 0 qx)
-        (b_at b qy 1) (mass_s1 b x elem_off dz 1 qx)
-        (b_at b qy 2) (mass_s1 b x elem_off dz 2 qx)
-        (b_at b qy 3) (mass_s1 b x elem_off dz 3 qx)
+    dot4_fma64
+        (b_at b qy 0) (b_at b qy 1) (b_at b qy 2) (b_at b qy 3)
+        (mass_s1 b x elem_off dz 0 qx) (mass_s1 b x elem_off dz 1 qx)
+        (mass_s1 b x elem_off dz 2 qx) (mass_s1 b x elem_off dz 3 qx)
 
 abbrev pub mass_s3 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 mass_s3 b d x elem_off qz qy qx =
     mul binary64
-        (lin4_spec
-            (b_at b qz 0) (mass_s2 b x elem_off 0 qy qx)
-            (b_at b qz 1) (mass_s2 b x elem_off 1 qy qx)
-            (b_at b qz 2) (mass_s2 b x elem_off 2 qy qx)
-            (b_at b qz 3) (mass_s2 b x elem_off 3 qy qx))
+        (dot4_fma64
+            (b_at b qz 0) (b_at b qz 1) (b_at b qz 2) (b_at b qz 3)
+            (mass_s2 b x elem_off 0 qy qx) (mass_s2 b x elem_off 1 qy qx)
+            (mass_s2 b x elem_off 2 qy qx) (mass_s2 b x elem_off 3 qy qx))
         (lane_f64 d (elem_off + qz * 16 + qy * 4 + qx))
 
 abbrev pub mass_s4 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 mass_s4 b d x elem_off qz qy dx =
-    lin4_spec
-        (mass_s3 b d x elem_off qz qy 0) (b_at b 0 dx)
-        (mass_s3 b d x elem_off qz qy 1) (b_at b 1 dx)
-        (mass_s3 b d x elem_off qz qy 2) (b_at b 2 dx)
-        (mass_s3 b d x elem_off qz qy 3) (b_at b 3 dx)
+    dot4_fma64
+        (mass_s3 b d x elem_off qz qy 0) (mass_s3 b d x elem_off qz qy 1)
+        (mass_s3 b d x elem_off qz qy 2) (mass_s3 b d x elem_off qz qy 3)
+        (b_at b 0 dx) (b_at b 1 dx) (b_at b 2 dx) (b_at b 3 dx)
 
 abbrev pub mass_s5 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 mass_s5 b d x elem_off qz dy dx =
-    lin4_spec
-        (b_at b 0 dy) (mass_s4 b d x elem_off qz 0 dx)
-        (b_at b 1 dy) (mass_s4 b d x elem_off qz 1 dx)
-        (b_at b 2 dy) (mass_s4 b d x elem_off qz 2 dx)
-        (b_at b 3 dy) (mass_s4 b d x elem_off qz 3 dx)
+    dot4_fma64
+        (b_at b 0 dy) (b_at b 1 dy) (b_at b 2 dy) (b_at b 3 dy)
+        (mass_s4 b d x elem_off qz 0 dx) (mass_s4 b d x elem_off qz 1 dx)
+        (mass_s4 b d x elem_off qz 2 dx) (mass_s4 b d x elem_off qz 3 dx)
 
 abbrev pub mass_s6 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 mass_s6 b d x elem_off dz dy dx =
-    lin4_spec
-        (b_at b 0 dz) (mass_s5 b d x elem_off 0 dy dx)
-        (b_at b 1 dz) (mass_s5 b d x elem_off 1 dy dx)
-        (b_at b 2 dz) (mass_s5 b d x elem_off 2 dy dx)
-        (b_at b 3 dz) (mass_s5 b d x elem_off 3 dy dx)
+    dot4_fma64
+        (b_at b 0 dz) (b_at b 1 dz) (b_at b 2 dz) (b_at b 3 dz)
+        (mass_s5 b d x elem_off 0 dy dx) (mass_s5 b d x elem_off 1 dy dx)
+        (mass_s5 b d x elem_off 2 dy dx) (mass_s5 b d x elem_off 3 dy dx)
 
 abbrev pub mass_q3_elem_spec :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
@@ -99,25 +255,76 @@ mass_q3_elem_spec b d x y_old elem_off dz dy dx =
         (lane_f64 y_old (elem_off + dz * 16 + dy * 4 + dx))
         (mass_s6 b d x elem_off dz dy dx)
 
+-- Even-odd 3D Mass: X -> Y -> [Z -> D -> Z^T] -> Y^T -> X^T + y_old accum
+abbrev pub mass_eo_s1 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_eo_s1 b x elem_off dz dy qx =
+    let off = elem_off + dz * 16 + dy * 4 in
+    mfem_eo_sym_fwd b
+        (lane_f64 x off) (lane_f64 x (off + 1)) (lane_f64 x (off + 2)) (lane_f64 x (off + 3)) qx
+
+abbrev pub mass_eo_s2 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_eo_s2 b x elem_off dz qy qx =
+    mfem_eo_sym_fwd b
+        (mass_eo_s1 b x elem_off dz 0 qx) (mass_eo_s1 b x elem_off dz 1 qx)
+        (mass_eo_s1 b x elem_off dz 2 qx) (mass_eo_s1 b x elem_off dz 3 qx) qy
+
+abbrev pub mass_eo_s3 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_eo_s3 b d x elem_off qz qy qx =
+    mul binary64
+        (mfem_eo_sym_fwd b
+            (mass_eo_s2 b x elem_off 0 qy qx) (mass_eo_s2 b x elem_off 1 qy qx)
+            (mass_eo_s2 b x elem_off 2 qy qx) (mass_eo_s2 b x elem_off 3 qy qx) qz)
+        (lane_f64 d (elem_off + qz * 16 + qy * 4 + qx))
+
+abbrev pub mass_eo_s4 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_eo_s4 b d x elem_off dz qy qx =
+    mfem_eo_sym_tr b
+        (mass_eo_s3 b d x elem_off 0 qy qx) (mass_eo_s3 b d x elem_off 1 qy qx)
+        (mass_eo_s3 b d x elem_off 2 qy qx) (mass_eo_s3 b d x elem_off 3 qy qx) dz
+
+abbrev pub mass_eo_s5 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_eo_s5 b d x elem_off dz dy qx =
+    mfem_eo_sym_tr b
+        (mass_eo_s4 b d x elem_off dz 0 qx) (mass_eo_s4 b d x elem_off dz 1 qx)
+        (mass_eo_s4 b d x elem_off dz 2 qx) (mass_eo_s4 b d x elem_off dz 3 qx) dy
+
+abbrev pub mass_eo_s6 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_eo_s6 b d x elem_off dz dy dx =
+    mfem_eo_sym_tr b
+        (mass_eo_s5 b d x elem_off dz dy 0) (mass_eo_s5 b d x elem_off dz dy 1)
+        (mass_eo_s5 b d x elem_off dz dy 2) (mass_eo_s5 b d x elem_off dz dy 3) dx
+
+abbrev pub mass_eo_elem_spec :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_eo_elem_spec b d x y_old elem_off dz dy dx =
+    add binary64
+        (lane_f64 y_old (elem_off + dz * 16 + dy * 4 + dx))
+        (mass_eo_s6 b d x elem_off dz dy dx)
+
+abbrev pub mass_opt_elem_spec :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+mass_opt_elem_spec b d x y_old elem_off dz dy dx =
+    cond (mfem_is_centrosym4_spec b)
+        (mass_eo_elem_spec b d x y_old elem_off dz dy dx)
+        (mass_q3_elem_spec b d x y_old elem_off dz dy dx)
+
 -- ============================================================================
--- 2. 3D Q3 Partial Assembly Diffusion (3-component gradient + symmetric 3x3)
+-- 3. Track 2: 3D Q3 Partial Assembly Diffusion (general `base` + even-odd `opt`)
 -- ============================================================================
 
 abbrev pub diff_dqq0 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 diff_dqq0 b g x x_off dz qy qx =
-    lin4_spec
-        (b_at b qy 0) (mass_s1 g x x_off dz 0 qx)
-        (b_at b qy 1) (mass_s1 g x x_off dz 1 qx)
-        (b_at b qy 2) (mass_s1 g x x_off dz 2 qx)
-        (b_at b qy 3) (mass_s1 g x x_off dz 3 qx)
+    dot4_fma64
+        (b_at b qy 0) (b_at b qy 1) (b_at b qy 2) (b_at b qy 3)
+        (mass_s1 g x x_off dz 0 qx) (mass_s1 g x x_off dz 1 qx)
+        (mass_s1 g x x_off dz 2 qx) (mass_s1 g x x_off dz 3 qx)
 
 abbrev pub diff_dqq1 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 diff_dqq1 b g x x_off dz qy qx =
-    lin4_spec
-        (b_at g qy 0) (mass_s1 b x x_off dz 0 qx)
-        (b_at g qy 1) (mass_s1 b x x_off dz 1 qx)
-        (b_at g qy 2) (mass_s1 b x x_off dz 2 qx)
-        (b_at g qy 3) (mass_s1 b x x_off dz 3 qx)
+    dot4_fma64
+        (b_at g qy 0) (b_at g qy 1) (b_at g qy 2) (b_at g qy 3)
+        (mass_s1 b x x_off dz 0 qx) (mass_s1 b x x_off dz 1 qx)
+        (mass_s1 b x x_off dz 2 qx) (mass_s1 b x x_off dz 3 qx)
 
 abbrev pub diff_dqq2 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 diff_dqq2 b x x_off dz qy qx =
@@ -125,45 +332,30 @@ diff_dqq2 b x x_off dz qy qx =
 
 abbrev pub diff_gx : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 diff_gx b g x x_off qz qy qx =
-    lin4_spec
-        (b_at b qz 0) (diff_dqq0 b g x x_off 0 qy qx)
-        (b_at b qz 1) (diff_dqq0 b g x x_off 1 qy qx)
-        (b_at b qz 2) (diff_dqq0 b g x x_off 2 qy qx)
-        (b_at b qz 3) (diff_dqq0 b g x x_off 3 qy qx)
+    dot4_fma64
+        (b_at b qz 0) (b_at b qz 1) (b_at b qz 2) (b_at b qz 3)
+        (diff_dqq0 b g x x_off 0 qy qx) (diff_dqq0 b g x x_off 1 qy qx)
+        (diff_dqq0 b g x x_off 2 qy qx) (diff_dqq0 b g x x_off 3 qy qx)
 
 abbrev pub diff_gy : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 diff_gy b g x x_off qz qy qx =
-    lin4_spec
-        (b_at b qz 0) (diff_dqq1 b g x x_off 0 qy qx)
-        (b_at b qz 1) (diff_dqq1 b g x x_off 1 qy qx)
-        (b_at b qz 2) (diff_dqq1 b g x x_off 2 qy qx)
-        (b_at b qz 3) (diff_dqq1 b g x x_off 3 qy qx)
+    dot4_fma64
+        (b_at b qz 0) (b_at b qz 1) (b_at b qz 2) (b_at b qz 3)
+        (diff_dqq1 b g x x_off 0 qy qx) (diff_dqq1 b g x x_off 1 qy qx)
+        (diff_dqq1 b g x x_off 2 qy qx) (diff_dqq1 b g x x_off 3 qy qx)
 
 abbrev pub diff_gz : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
 diff_gz b g x x_off qz qy qx =
-    lin4_spec
-        (b_at g qz 0) (diff_dqq2 b x x_off 0 qy qx)
-        (b_at g qz 1) (diff_dqq2 b x x_off 1 qy qx)
-        (b_at g qz 2) (diff_dqq2 b x x_off 2 qy qx)
-        (b_at g qz 3) (diff_dqq2 b x x_off 3 qy qx)
-
-abbrev pub symm_matvec_r0 : Float → Float → Float → Float → Float → Float → Float
-symm_matvec_r0 d00 d01 d02 gx gy gz =
-    mul_add binary64 d02 gz (mul_add binary64 d01 gy (mul binary64 d00 gx))
-
-abbrev pub symm_matvec_r1 : Float → Float → Float → Float → Float → Float → Float
-symm_matvec_r1 d01 d11 d12 gx gy gz =
-    mul_add binary64 d12 gz (mul_add binary64 d11 gy (mul binary64 d01 gx))
-
-abbrev pub symm_matvec_r2 : Float → Float → Float → Float → Float → Float → Float
-symm_matvec_r2 d02 d12 d22 gx gy gz =
-    mul_add binary64 d22 gz (mul_add binary64 d12 gy (mul binary64 d02 gx))
+    dot4_fma64
+        (b_at g qz 0) (b_at g qz 1) (b_at g qz 2) (b_at g qz 3)
+        (diff_dqq2 b x x_off 0 qy qx) (diff_dqq2 b x x_off 1 qy qx)
+        (diff_dqq2 b x x_off 2 qy qx) (diff_dqq2 b x x_off 3 qy qx)
 
 abbrev pub diff_qqq0 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_qqq0 b g d x x_off d_off qz qy qx =
     let q = d_off + qz * 16 + qy * 4 + qx in
-    symm_matvec_r0
+    dot3_fma64
         (lane_f64 d q) (lane_f64 d (q + 64)) (lane_f64 d (q + 128))
         (diff_gx b g x x_off qz qy qx)
         (diff_gy b g x x_off qz qy qx)
@@ -173,7 +365,7 @@ abbrev pub diff_qqq1 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_qqq1 b g d x x_off d_off qz qy qx =
     let q = d_off + qz * 16 + qy * 4 + qx in
-    symm_matvec_r1
+    dot3_fma64
         (lane_f64 d (q + 64)) (lane_f64 d (q + 192)) (lane_f64 d (q + 256))
         (diff_gx b g x x_off qz qy qx)
         (diff_gy b g x x_off qz qy qx)
@@ -183,7 +375,7 @@ abbrev pub diff_qqq2 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_qqq2 b g d x x_off d_off qz qy qx =
     let q = d_off + qz * 16 + qy * 4 + qx in
-    symm_matvec_r2
+    dot3_fma64
         (lane_f64 d (q + 128)) (lane_f64 d (q + 256)) (lane_f64 d (q + 320))
         (diff_gx b g x x_off qz qy qx)
         (diff_gy b g x x_off qz qy qx)
@@ -192,68 +384,60 @@ diff_qqq2 b g d x x_off d_off qz qy qx =
 abbrev pub diff_qqd0 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_qqd0 b g d x x_off d_off qz qy dx =
-    lin4_spec
-        (diff_qqq0 b g d x x_off d_off qz qy 0) (b_at g 0 dx)
-        (diff_qqq0 b g d x x_off d_off qz qy 1) (b_at g 1 dx)
-        (diff_qqq0 b g d x x_off d_off qz qy 2) (b_at g 2 dx)
-        (diff_qqq0 b g d x x_off d_off qz qy 3) (b_at g 3 dx)
+    dot4_fma64
+        (diff_qqq0 b g d x x_off d_off qz qy 0) (diff_qqq0 b g d x x_off d_off qz qy 1)
+        (diff_qqq0 b g d x x_off d_off qz qy 2) (diff_qqq0 b g d x x_off d_off qz qy 3)
+        (b_at g 0 dx) (b_at g 1 dx) (b_at g 2 dx) (b_at g 3 dx)
 
 abbrev pub diff_qqd1 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_qqd1 b g d x x_off d_off qz qy dx =
-    lin4_spec
-        (diff_qqq1 b g d x x_off d_off qz qy 0) (b_at b 0 dx)
-        (diff_qqq1 b g d x x_off d_off qz qy 1) (b_at b 1 dx)
-        (diff_qqq1 b g d x x_off d_off qz qy 2) (b_at b 2 dx)
-        (diff_qqq1 b g d x x_off d_off qz qy 3) (b_at b 3 dx)
+    dot4_fma64
+        (diff_qqq1 b g d x x_off d_off qz qy 0) (diff_qqq1 b g d x x_off d_off qz qy 1)
+        (diff_qqq1 b g d x x_off d_off qz qy 2) (diff_qqq1 b g d x x_off d_off qz qy 3)
+        (b_at b 0 dx) (b_at b 1 dx) (b_at b 2 dx) (b_at b 3 dx)
 
 abbrev pub diff_qqd2 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_qqd2 b g d x x_off d_off qz qy dx =
-    lin4_spec
-        (diff_qqq2 b g d x x_off d_off qz qy 0) (b_at b 0 dx)
-        (diff_qqq2 b g d x x_off d_off qz qy 1) (b_at b 1 dx)
-        (diff_qqq2 b g d x x_off d_off qz qy 2) (b_at b 2 dx)
-        (diff_qqq2 b g d x x_off d_off qz qy 3) (b_at b 3 dx)
+    dot4_fma64
+        (diff_qqq2 b g d x x_off d_off qz qy 0) (diff_qqq2 b g d x x_off d_off qz qy 1)
+        (diff_qqq2 b g d x x_off d_off qz qy 2) (diff_qqq2 b g d x x_off d_off qz qy 3)
+        (b_at b 0 dx) (b_at b 1 dx) (b_at b 2 dx) (b_at b 3 dx)
 
 abbrev pub diff_qdd01 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_qdd01 b g d x x_off d_off qz dy dx =
     add binary64
-        (lin4_spec
-            (b_at b 0 dy) (diff_qqd0 b g d x x_off d_off qz 0 dx)
-            (b_at b 1 dy) (diff_qqd0 b g d x x_off d_off qz 1 dx)
-            (b_at b 2 dy) (diff_qqd0 b g d x x_off d_off qz 2 dx)
-            (b_at b 3 dy) (diff_qqd0 b g d x x_off d_off qz 3 dx))
-        (lin4_spec
-            (b_at g 0 dy) (diff_qqd1 b g d x x_off d_off qz 0 dx)
-            (b_at g 1 dy) (diff_qqd1 b g d x x_off d_off qz 1 dx)
-            (b_at g 2 dy) (diff_qqd1 b g d x x_off d_off qz 2 dx)
-            (b_at g 3 dy) (diff_qqd1 b g d x x_off d_off qz 3 dx))
+        (dot4_fma64
+            (b_at b 0 dy) (b_at b 1 dy) (b_at b 2 dy) (b_at b 3 dy)
+            (diff_qqd0 b g d x x_off d_off qz 0 dx) (diff_qqd0 b g d x x_off d_off qz 1 dx)
+            (diff_qqd0 b g d x x_off d_off qz 2 dx) (diff_qqd0 b g d x x_off d_off qz 3 dx))
+        (dot4_fma64
+            (b_at g 0 dy) (b_at g 1 dy) (b_at g 2 dy) (b_at g 3 dy)
+            (diff_qqd1 b g d x x_off d_off qz 0 dx) (diff_qqd1 b g d x x_off d_off qz 1 dx)
+            (diff_qqd1 b g d x x_off d_off qz 2 dx) (diff_qqd1 b g d x x_off d_off qz 3 dx))
 
 abbrev pub diff_qdd2 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_qdd2 b g d x x_off d_off qz dy dx =
-    lin4_spec
-        (b_at b 0 dy) (diff_qqd2 b g d x x_off d_off qz 0 dx)
-        (b_at b 1 dy) (diff_qqd2 b g d x x_off d_off qz 1 dx)
-        (b_at b 2 dy) (diff_qqd2 b g d x x_off d_off qz 2 dx)
-        (b_at b 3 dy) (diff_qqd2 b g d x x_off d_off qz 3 dx)
+    dot4_fma64
+        (b_at b 0 dy) (b_at b 1 dy) (b_at b 2 dy) (b_at b 3 dy)
+        (diff_qqd2 b g d x x_off d_off qz 0 dx) (diff_qqd2 b g d x x_off d_off qz 1 dx)
+        (diff_qqd2 b g d x x_off d_off qz 2 dx) (diff_qqd2 b g d x x_off d_off qz 3 dx)
 
 abbrev pub diff_s6 :
     List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
 diff_s6 b g d x x_off d_off dz dy dx =
     add binary64
-        (lin4_spec
-            (b_at b 0 dz) (diff_qdd01 b g d x x_off d_off 0 dy dx)
-            (b_at b 1 dz) (diff_qdd01 b g d x x_off d_off 1 dy dx)
-            (b_at b 2 dz) (diff_qdd01 b g d x x_off d_off 2 dy dx)
-            (b_at b 3 dz) (diff_qdd01 b g d x x_off d_off 3 dy dx))
-        (lin4_spec
-            (b_at g 0 dz) (diff_qdd2 b g d x x_off d_off 0 dy dx)
-            (b_at g 1 dz) (diff_qdd2 b g d x x_off d_off 1 dy dx)
-            (b_at g 2 dz) (diff_qdd2 b g d x x_off d_off 2 dy dx)
-            (b_at g 3 dz) (diff_qdd2 b g d x x_off d_off 3 dy dx))
+        (dot4_fma64
+            (b_at b 0 dz) (b_at b 1 dz) (b_at b 2 dz) (b_at b 3 dz)
+            (diff_qdd01 b g d x x_off d_off 0 dy dx) (diff_qdd01 b g d x x_off d_off 1 dy dx)
+            (diff_qdd01 b g d x x_off d_off 2 dy dx) (diff_qdd01 b g d x x_off d_off 3 dy dx))
+        (dot4_fma64
+            (b_at g 0 dz) (b_at g 1 dz) (b_at g 2 dz) (b_at g 3 dz)
+            (diff_qdd2 b g d x x_off d_off 0 dy dx) (diff_qdd2 b g d x x_off d_off 1 dy dx)
+            (diff_qdd2 b g d x x_off d_off 2 dy dx) (diff_qdd2 b g d x x_off d_off 3 dy dx))
 
 abbrev pub diff_q3_elem_spec :
     List Float → List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
@@ -261,6 +445,181 @@ diff_q3_elem_spec b g d x y_old x_off d_off dz dy dx =
     add binary64
         (lane_f64 y_old (x_off + dz * 16 + dy * 4 + dx))
         (diff_s6 b g d x x_off d_off dz dy dx)
+
+-- Even-odd 3D Diffusion: X -> Y -> [Z -> 3x3 metric -> Z^T] -> Y^T(merged) -> X^T(merged)
+abbrev pub diff_eo_gx_x : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_gx_x g x x_off dz dy qx =
+    let off = x_off + dz * 16 + dy * 4 in
+    mfem_eo_anti_fwd g
+        (lane_f64 x off) (lane_f64 x (off + 1)) (lane_f64 x (off + 2)) (lane_f64 x (off + 3)) qx
+
+abbrev pub diff_eo_dqq0 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_dqq0 b g x x_off dz qy qx =
+    mfem_eo_sym_fwd b
+        (diff_eo_gx_x g x x_off dz 0 qx) (diff_eo_gx_x g x x_off dz 1 qx)
+        (diff_eo_gx_x g x x_off dz 2 qx) (diff_eo_gx_x g x x_off dz 3 qx) qy
+
+abbrev pub diff_eo_dqq1 : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_dqq1 b g x x_off dz qy qx =
+    mfem_eo_anti_fwd g
+        (mass_eo_s1 b x x_off dz 0 qx) (mass_eo_s1 b x x_off dz 1 qx)
+        (mass_eo_s1 b x x_off dz 2 qx) (mass_eo_s1 b x x_off dz 3 qx) qy
+
+abbrev pub diff_eo_dqq2 : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_dqq2 b x x_off dz qy qx =
+    mass_eo_s2 b x x_off dz qy qx
+
+abbrev pub diff_eo_gx : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_gx b g x x_off qz qy qx =
+    mfem_eo_sym_fwd b
+        (diff_eo_dqq0 b g x x_off 0 qy qx) (diff_eo_dqq0 b g x x_off 1 qy qx)
+        (diff_eo_dqq0 b g x x_off 2 qy qx) (diff_eo_dqq0 b g x x_off 3 qy qx) qz
+
+abbrev pub diff_eo_gy : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_gy b g x x_off qz qy qx =
+    mfem_eo_sym_fwd b
+        (diff_eo_dqq1 b g x x_off 0 qy qx) (diff_eo_dqq1 b g x x_off 1 qy qx)
+        (diff_eo_dqq1 b g x x_off 2 qy qx) (diff_eo_dqq1 b g x x_off 3 qy qx) qz
+
+abbrev pub diff_eo_gz : List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_gz b g x x_off qz qy qx =
+    mfem_eo_anti_fwd g
+        (diff_eo_dqq2 b x x_off 0 qy qx) (diff_eo_dqq2 b x x_off 1 qy qx)
+        (diff_eo_dqq2 b x x_off 2 qy qx) (diff_eo_dqq2 b x x_off 3 qy qx) qz
+
+abbrev pub diff_eo_m0 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_m0 b g d x x_off d_off qz qy qx =
+    let q = d_off + qz * 16 + qy * 4 + qx in
+    dot3_fma64
+        (lane_f64 d q) (lane_f64 d (q + 64)) (lane_f64 d (q + 128))
+        (diff_eo_gx b g x x_off qz qy qx)
+        (diff_eo_gy b g x x_off qz qy qx)
+        (diff_eo_gz b g x x_off qz qy qx)
+
+abbrev pub diff_eo_m1 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_m1 b g d x x_off d_off qz qy qx =
+    let q = d_off + qz * 16 + qy * 4 + qx in
+    dot3_fma64
+        (lane_f64 d (q + 64)) (lane_f64 d (q + 192)) (lane_f64 d (q + 256))
+        (diff_eo_gx b g x x_off qz qy qx)
+        (diff_eo_gy b g x x_off qz qy qx)
+        (diff_eo_gz b g x x_off qz qy qx)
+
+abbrev pub diff_eo_m2 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_m2 b g d x x_off d_off qz qy qx =
+    let q = d_off + qz * 16 + qy * 4 + qx in
+    dot3_fma64
+        (lane_f64 d (q + 128)) (lane_f64 d (q + 256)) (lane_f64 d (q + 320))
+        (diff_eo_gx b g x x_off qz qy qx)
+        (diff_eo_gy b g x x_off qz qy qx)
+        (diff_eo_gz b g x x_off qz qy qx)
+
+abbrev pub diff_eo_z0 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_z0 b g d x x_off d_off dz qy qx =
+    mfem_eo_sym_tr b
+        (diff_eo_m0 b g d x x_off d_off 0 qy qx) (diff_eo_m0 b g d x x_off d_off 1 qy qx)
+        (diff_eo_m0 b g d x x_off d_off 2 qy qx) (diff_eo_m0 b g d x x_off d_off 3 qy qx) dz
+
+abbrev pub diff_eo_z1 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_z1 b g d x x_off d_off dz qy qx =
+    mfem_eo_sym_tr b
+        (diff_eo_m1 b g d x x_off d_off 0 qy qx) (diff_eo_m1 b g d x x_off d_off 1 qy qx)
+        (diff_eo_m1 b g d x x_off d_off 2 qy qx) (diff_eo_m1 b g d x x_off d_off 3 qy qx) dz
+
+abbrev pub diff_eo_z2 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_z2 b g d x x_off d_off dz qy qx =
+    mfem_eo_anti_tr g
+        (diff_eo_m2 b g d x x_off d_off 0 qy qx) (diff_eo_m2 b g d x x_off d_off 1 qy qx)
+        (diff_eo_m2 b g d x x_off d_off 2 qy qx) (diff_eo_m2 b g d x x_off d_off 3 qy qx) dz
+
+abbrev pub diff_eo_u0 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_u0 b g d x x_off d_off dz dy qx =
+    mfem_eo_sym_tr b
+        (diff_eo_z0 b g d x x_off d_off dz 0 qx) (diff_eo_z0 b g d x x_off d_off dz 1 qx)
+        (diff_eo_z0 b g d x x_off d_off dz 2 qx) (diff_eo_z0 b g d x x_off d_off dz 3 qx) dy
+
+abbrev pub diff_eo_u12 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_u12 b g d x x_off d_off dz dy qx =
+    add binary64
+        (mfem_eo_anti_tr g
+            (diff_eo_z1 b g d x x_off d_off dz 0 qx) (diff_eo_z1 b g d x x_off d_off dz 1 qx)
+            (diff_eo_z1 b g d x x_off d_off dz 2 qx) (diff_eo_z1 b g d x x_off d_off dz 3 qx) dy)
+        (mfem_eo_sym_tr b
+            (diff_eo_z2 b g d x x_off d_off dz 0 qx) (diff_eo_z2 b g d x x_off d_off dz 1 qx)
+            (diff_eo_z2 b g d x x_off d_off dz 2 qx) (diff_eo_z2 b g d x x_off d_off dz 3 qx) dy)
+
+abbrev pub diff_eo_s6 :
+    List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_s6 b g d x x_off d_off dz dy dx =
+    add binary64
+        (mfem_eo_anti_tr g
+            (diff_eo_u0 b g d x x_off d_off dz dy 0) (diff_eo_u0 b g d x x_off d_off dz dy 1)
+            (diff_eo_u0 b g d x x_off d_off dz dy 2) (diff_eo_u0 b g d x x_off d_off dz dy 3) dx)
+        (mfem_eo_sym_tr b
+            (diff_eo_u12 b g d x x_off d_off dz dy 0) (diff_eo_u12 b g d x x_off d_off dz dy 1)
+            (diff_eo_u12 b g d x x_off d_off dz dy 2) (diff_eo_u12 b g d x x_off d_off dz dy 3) dx)
+
+abbrev pub diff_eo_elem_spec :
+    List Float → List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_eo_elem_spec b g d x y_old x_off d_off dz dy dx =
+    add binary64
+        (lane_f64 y_old (x_off + dz * 16 + dy * 4 + dx))
+        (diff_eo_s6 b g d x x_off d_off dz dy dx)
+
+abbrev pub diff_opt_elem_spec :
+    List Float → List Float → List Float → List Float → List Float → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+diff_opt_elem_spec b g d x y_old x_off d_off dz dy dx =
+    cond (mfem_is_centrosym4_spec b && mfem_is_anticentrosym4_spec g)
+        (diff_eo_elem_spec b g d x y_old x_off d_off dz dy dx)
+        (diff_q3_elem_spec b g d x y_old x_off d_off dz dy dx)
+
+-- ============================================================================
+-- 4. Exact Rational (ℚ) Algebraic Specifications
+-- ============================================================================
+
+abbrev pub MfemCentrosym4 : (ℕ → ℕ → ℚ) → Type 0
+MfemCentrosym4 B =
+    (q : ℕ) → (d : ℕ) → q < 4 → d < 4 → B (3 - q) (3 - d) ≡ B q d
+
+abbrev pub MfemAntiCentrosym4 : (ℕ → ℕ → ℚ) → Type 0
+MfemAntiCentrosym4 G =
+    (q : ℕ) → (d : ℕ) → q < 4 → d < 4 → G (3 - q) (3 - d) ≡ negℚ (G q d)
+
+abbrev pub mfem_matvec4_q : (ℕ → ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℚ
+mfem_matvec4_q M x q =
+    M q 0 *ℚ x 0 +ℚ M q 1 *ℚ x 1 +ℚ M q 2 *ℚ x 2 +ℚ M q 3 *ℚ x 3
+
+abbrev pub mfem_eo_ye_q : (ℕ → ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℚ
+mfem_eo_ye_q M x r =
+    (q_half *ℚ (M r 0 +ℚ M r 3)) *ℚ (x 0 +ℚ x 3)
+    +ℚ (q_half *ℚ (M r 1 +ℚ M r 2)) *ℚ (x 1 +ℚ x 2)
+
+abbrev pub mfem_eo_yo_q : (ℕ → ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℚ
+mfem_eo_yo_q M x r =
+    (q_half *ℚ (M r 0 -ℚ M r 3)) *ℚ (x 0 -ℚ x 3)
+    +ℚ (q_half *ℚ (M r 1 -ℚ M r 2)) *ℚ (x 1 -ℚ x 2)
+
+unfoldable pub mfem_eo_sym_q : (ℕ → ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℚ
+mfem_eo_sym_q M x zero = mfem_eo_ye_q M x 0 +ℚ mfem_eo_yo_q M x 0
+mfem_eo_sym_q M x (suc zero) = mfem_eo_ye_q M x 1 +ℚ mfem_eo_yo_q M x 1
+mfem_eo_sym_q M x (suc (suc zero)) = mfem_eo_ye_q M x 1 -ℚ mfem_eo_yo_q M x 1
+mfem_eo_sym_q M x (suc (suc (suc zero))) = mfem_eo_ye_q M x 0 -ℚ mfem_eo_yo_q M x 0
+mfem_eo_sym_q _ _ _ = 𝟘
+
+unfoldable pub mfem_eo_anti_q : (ℕ → ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℚ
+mfem_eo_anti_q M x zero = mfem_eo_ye_q M x 0 +ℚ mfem_eo_yo_q M x 0
+mfem_eo_anti_q M x (suc zero) = mfem_eo_ye_q M x 1 +ℚ mfem_eo_yo_q M x 1
+mfem_eo_anti_q M x (suc (suc zero)) = mfem_eo_yo_q M x 1 -ℚ mfem_eo_ye_q M x 1
+mfem_eo_anti_q M x (suc (suc (suc zero))) = mfem_eo_yo_q M x 0 -ℚ mfem_eo_ye_q M x 0
+mfem_eo_anti_q _ _ _ = 𝟘
 
 -- Exact rational (ℚ) symmetric 3x3 bilinear form: u^T D v
 abbrev pub symm3_quad_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
@@ -270,47 +629,71 @@ symm3_quad_q d00 d01 d02 d11 d12 d22 u0 u1 u2 v0 v1 v2 =
     +ℚ u2 *ℚ ((d02 *ℚ v0 +ℚ d12 *ℚ v1) +ℚ d22 *ℚ v2)
 
 -- ============================================================================
--- 3. Vector Dot Product (exact IEEE-754 accumulators + ℚ 4-way equivalence)
+-- 5. Track 3: Vector Dot Product (8x f64x4 = 32-wide unrolled FMA + ℚ spec)
 -- ============================================================================
 
-unfoldable pub dot_seq_f64 : List Float → List Float → ℕ → Float
-dot_seq_f64 _ _ zero = canonicalize zero64
-dot_seq_f64 x y (suc k) =
-    add binary64 (dot_seq_f64 x y k) (mul binary64 (lane_f64 x k) (lane_f64 y k))
+unfoldable pub mfem_dot_lane32_fma : List Float → List Float → ℕ → ℕ → ℕ → Float
+mfem_dot_lane32_fma _ _ _ _ zero = canonicalize zero64
+mfem_dot_lane32_fma x y off l (suc b) =
+    let idx = b * 32 + off + l in
+    fir_mac_fma64 (mfem_dot_lane32_fma x y off l b) (lane_f64 x idx) (lane_f64 y idx)
 
-unfoldable pub dot_lane16_fma : List Float → List Float → ℕ → ℕ → ℕ → Float
-dot_lane16_fma _ _ _ _ zero = canonicalize zero64
-dot_lane16_fma x y off l (suc b) =
-    let idx = b * 16 + off + l in
-    mul_add binary64 (lane_f64 x idx) (lane_f64 y idx) (dot_lane16_fma x y off l b)
-
-abbrev pub dot_combine4_fma : List Float → List Float → ℕ → ℕ → Float
-dot_combine4_fma x y b16 l =
+abbrev pub mfem_dot_combine8_fma : List Float → List Float → ℕ → ℕ → Float
+mfem_dot_combine8_fma x y b32 l =
     add binary64
-        (add binary64 (dot_lane16_fma x y 0 l b16) (dot_lane16_fma x y 4 l b16))
-        (add binary64 (dot_lane16_fma x y 8 l b16) (dot_lane16_fma x y 12 l b16))
+        (add binary64
+            (add binary64 (mfem_dot_lane32_fma x y 0 l b32) (mfem_dot_lane32_fma x y 4 l b32))
+            (add binary64 (mfem_dot_lane32_fma x y 8 l b32) (mfem_dot_lane32_fma x y 12 l b32)))
+        (add binary64
+            (add binary64 (mfem_dot_lane32_fma x y 16 l b32) (mfem_dot_lane32_fma x y 20 l b32))
+            (add binary64 (mfem_dot_lane32_fma x y 24 l b32) (mfem_dot_lane32_fma x y 28 l b32)))
 
-unfoldable pub dot_lane4_fma : List Float → List Float → Float → ℕ → ℕ → ℕ → Float
-dot_lane4_fma _ _ init _ _ zero = init
-dot_lane4_fma x y init start l (suc b) =
+unfoldable pub mfem_dot_lane4_fma : List Float → List Float → Float → ℕ → ℕ → ℕ → Float
+mfem_dot_lane4_fma _ _ init _ _ zero = init
+mfem_dot_lane4_fma x y init start l (suc b) =
     let idx = start + b * 4 + l in
-    mul_add binary64 (lane_f64 x idx) (lane_f64 y idx) (dot_lane4_fma x y init start l b)
+    fir_mac_fma64 (mfem_dot_lane4_fma x y init start l b) (lane_f64 x idx) (lane_f64 y idx)
 
-unfoldable pub dot_tail_nofma : List Float → List Float → Float → ℕ → ℕ → Float
-dot_tail_nofma _ _ acc _ zero = acc
-dot_tail_nofma x y acc start (suc k) =
+unfoldable pub mfem_dot_tail_nofma : List Float → List Float → Float → ℕ → ℕ → Float
+mfem_dot_tail_nofma _ _ acc _ zero = acc
+mfem_dot_tail_nofma x y acc start (suc k) =
     let idx = start + k in
-    add binary64 (dot_tail_nofma x y acc start k) (mul binary64 (lane_f64 x idx) (lane_f64 y idx))
+    fir_mac64 (mfem_dot_tail_nofma x y acc start k) (lane_f64 x idx) (lane_f64 y idx)
 
-abbrev pub dot_opt_f64 : List Float → List Float → ℕ → Float
-dot_opt_f64 x y n =
-    let b16 = n / 16 in
-    let lim16 = b16 * 16 in
-    let b4 = (n - lim16) / 4 in
-    let lim4 = lim16 + b4 * 4 in
-    let a0 = dot_lane4_fma x y (dot_combine4_fma x y b16 0) lim16 0 b4 in
-    let a1 = dot_lane4_fma x y (dot_combine4_fma x y b16 1) lim16 1 b4 in
-    let a2 = dot_lane4_fma x y (dot_combine4_fma x y b16 2) lim16 2 b4 in
-    let a3 = dot_lane4_fma x y (dot_combine4_fma x y b16 3) lim16 3 b4 in
-    let hsum = add binary64 (add binary64 a0 a1) (add binary64 a2 a3) in
-    dot_tail_nofma x y hsum lim4 (n - lim4)
+abbrev pub mfem_dot_opt32_f64 : List Float → List Float → ℕ → Float
+mfem_dot_opt32_f64 x y n =
+    let b32 = n / 32 in
+    let lim32 = b32 * 32 in
+    let b4 = (n - lim32) / 4 in
+    let lim4 = lim32 + b4 * 4 in
+    let a0 = mfem_dot_lane4_fma x y (mfem_dot_combine8_fma x y b32 0) lim32 0 b4 in
+    let a1 = mfem_dot_lane4_fma x y (mfem_dot_combine8_fma x y b32 1) lim32 1 b4 in
+    let a2 = mfem_dot_lane4_fma x y (mfem_dot_combine8_fma x y b32 2) lim32 2 b4 in
+    let a3 = mfem_dot_lane4_fma x y (mfem_dot_combine8_fma x y b32 3) lim32 3 b4 in
+    mfem_dot_tail_nofma x y (hsum4_f64 a0 a1 a2 a3) lim4 (n - lim4)
+
+-- Exact ℚ spec matching 8x f64x4 = 32-wide unrolled + 4-wide + scalar tail dot
+abbrev pub mfem_dot32_lane_q : (ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℕ → ℕ → ℚ
+mfem_dot32_lane_q _ _ _ _ zero = 𝟘
+mfem_dot32_lane_q x y g l (suc b) =
+    mfem_dot32_lane_q x y g l b +ℚ x (b * 32 + g * 4 + l) *ℚ y (b * 32 + g * 4 + l)
+
+abbrev pub mfem_dot32_merged_lane_q : (ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℕ → ℚ
+mfem_dot32_merged_lane_q x y b l =
+    ((mfem_dot32_lane_q x y 0 l b +ℚ mfem_dot32_lane_q x y 1 l b)
+     +ℚ (mfem_dot32_lane_q x y 2 l b +ℚ mfem_dot32_lane_q x y 3 l b))
+    +ℚ ((mfem_dot32_lane_q x y 4 l b +ℚ mfem_dot32_lane_q x y 5 l b)
+        +ℚ (mfem_dot32_lane_q x y 6 l b +ℚ mfem_dot32_lane_q x y 7 l b))
+
+abbrev pub mfem_dot4_rem32_lane_q : (ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℕ → ℕ → ℚ
+mfem_dot4_rem32_lane_q x y b l zero = mfem_dot32_merged_lane_q x y b l
+mfem_dot4_rem32_lane_q x y b l (suc r) =
+    mfem_dot4_rem32_lane_q x y b l r +ℚ x (b * 32 + r * 4 + l) *ℚ y (b * 32 + r * 4 + l)
+
+abbrev pub mfem_dot32_q : (ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℚ
+mfem_dot32_q x y n =
+    let b = n / 32 in
+    let r = (n % 32) / 4 in
+    let lane = mfem_dot4_rem32_lane_q x y b in
+    let hsum = (lane 0 r +ℚ lane 1 r) +ℚ (lane 2 r +ℚ lane 3 r) in
+    dot_tail_q x y hsum (b * 32 + r * 4) ((n % 32) % 4)

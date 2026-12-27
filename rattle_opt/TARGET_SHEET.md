@@ -4,7 +4,7 @@
 
 - **Upstream URL:** `https://github.com/mfem/mfem.git`
 - **Base Commit:** `4cd8e52` (`origin/master`, MFEM `4.10.1`, grafted shallow clone)
-- **Local Branch:** `rattle-opt`
+- **Local Branch:** `feature/rattle-opt` (Rattle cleanroom proof crate) / `perf/rattle-opt` (native C++ backport off `master`)
 - **PR Base Branch:** `master` (upstream merges approved PRs into `next`, then `master`; see `CONTRIBUTING.md`)
 - **Root License:** `BSD-3-Clause` (`LICENSE`: Lawrence Livermore National Security, LLC, 2010–2026; permissive, NOT copyleft)
 - **Third-Party Notices (`NOTICE`):** AmgXWrapper (MIT), Catch++ (Boost 1.0), Gecko (BSD-3), gslib (BSD-3), Picojson (custom 2-clause), TinyXML2 (zlib), Zstr (MIT). None are in our target PA kernel paths.
@@ -45,7 +45,7 @@
 |---|---|---|---|---|---|
 | Linux x86-64 GCC Release (Default) | CPU Serial (`forall` / `forall_3D` -> sequential loops), `real_t = double` | GCC 16.2.1 (`-O3 -std=c++20 -march=znver4`) | `-ffp-contract=fast` (audited strictly at `-ffp-contract=off`) | 8 MB Linux stack; watch fallback `DofQuadLimits_CPU::MAX_D1D = 24` (~331 KB frame in `PADiffusionApply3D`) | **Native (run + pinned CPU-0 bench)** |
 | Linux x86-64 Clang Release | CPU Serial / OpenMP, `real_t = double` | Clang 23.1.5 (`-O3 -march=znver4`) | `-ffp-contract=on` (audited at `-ffp-contract=off`) | 8 MB Linux stack | **Native (run + pinned CPU-0 bench)** |
-| Linux x86-64 Rattle FFI | Proved `libmfem_rattle.so` (`-O3`, AVX2/FMA) | Rattle + AnTT (`x86_64-linux`, 0 axioms) | Explicit FMA / non-contracted per Regime B | Flat stack, 0 inner-loop `%rsp` spills | **Native (run + pinned CPU-0 bench)** |
+| Linux x86-64 Rattle FFI | Proved `libmfem_rattle.so` (`-O3`, whole-program, AVX2/FMA) | Rattle + AnTT + `@rattle_dsp_proofs` (`3721009d4`, `x86_64-linux`, 0 axioms) | Explicit FMA / non-contracted per Regime B/C | Flat stack, 0 `ud2` traps in kernels/bridge | **Native (run + pinned CPU-0 bench)** |
 | Linux x86-64 Zig Rewrite | Native `@Vector` AVX2/FMA (`ReleaseFast`) | Zig (`x86_64-linux`) | Explicit `@mulAdd` or strict mul+add | Flat stack | **Native (run + pinned CPU-0 bench)** |
 | ARM64 Linux (Emulated) | Portable C++ / Zig (`aarch64-linux-musl`) | `zig c++` + `qemu-aarch64-static` | Default ON vs `-ffp-contract=off` | 8 MB | **Emulated (correctness only — no timing)** |
 | GPU (CUDA/HIP/OCCA/CEED) | `SmemPA*` shared-memory kernels / `libCEED` | nvcc / hipcc | Device FMA | Shared memory & block thread limits | **Not tested in Step 1** |
