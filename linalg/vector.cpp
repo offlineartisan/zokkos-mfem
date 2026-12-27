@@ -1080,6 +1080,38 @@ real_t Vector::Normlp(real_t p) const
    return Normlinf(); // else p >= infinity()
 }
 
+namespace
+{
+
+inline real_t DotUnrolledHost(const real_t *x, const real_t *y, const int n)
+{
+   constexpr int K = 32;
+   real_t acc[K] = {};
+   int i = 0;
+   for (; i + K <= n; i += K)
+   {
+      for (int k = 0; k < K; ++k)
+      {
+         acc[k] += x[i + k] * y[i + k];
+      }
+   }
+   real_t tail = real_t(0.0);
+   for (; i < n; ++i)
+   {
+      tail += x[i] * y[i];
+   }
+   for (int stride = K / 2; stride > 0; stride /= 2)
+   {
+      for (int k = 0; k < stride; ++k)
+      {
+         acc[k] += acc[k + stride];
+      }
+   }
+   return acc[0] + tail;
+}
+
+} // namespace
+
 real_t Vector::operator*(const Vector &v) const
 {
    MFEM_ASSERT(size == v.size, "incompatible Vectors!");
@@ -1129,11 +1161,10 @@ real_t Vector::operator*(const Vector &v) const
          const int stride = (size + nt - 1) / nt;
          const int start = tid * stride;
          const int stop = std::min(start + stride, size);
-         real_t my_dot = 0.0;
-         for (int i = start; i < stop; i++)
-         {
-            my_dot += m_data[i] * v_data[i];
-         }
+         const real_t my_dot =
+            (start < stop) ? DotUnrolledHost(m_data + start, v_data + start,
+                                             stop - start)
+                           : real_t(0.0);
          #pragma omp barrier
          th_dot(tid) = my_dot;
       }
@@ -1151,8 +1182,8 @@ real_t Vector::operator*(const Vector &v) const
    }
 #endif // MFEM_USE_OPENMP
 
-   // All other CPU backends
-   return compute_dot();
+   // All other CPU backends: vector-friendly multi-accumulator reduction
+   return DotUnrolledHost(m_data, v_data, size);
 }
 
 real_t Vector::Min() const

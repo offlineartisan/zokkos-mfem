@@ -21,6 +21,10 @@
 
 #include "bilininteg_mass_pa_simplices.hpp"
 
+#include <cmath>
+#include <cstring>
+#include <type_traits>
+
 namespace mfem
 {
 
@@ -1124,6 +1128,593 @@ inline void PAMassApply3D(const int NE,
    });
 }
 
+namespace pa_mass_host
+{
+
+template <int D, int Q>
+inline bool IsCentrosymmetric(const real_t *b_)
+{
+   const real_t tol = (sizeof(real_t) == 4) ? real_t(1e-5) : real_t(1e-12);
+   for (int d = 0; d < D; ++d)
+   {
+      for (int q = 0; q < Q; ++q)
+      {
+         const real_t a = b_[q + Q * d];
+         const real_t c = b_[(Q - 1 - q) + Q * (D - 1 - d)];
+         const real_t diff = std::abs(a - c);
+         const real_t scale = real_t(1.0) + std::abs(a) + std::abs(c);
+         if (!(diff <= tol * scale)) { return false; }
+      }
+   }
+   return true;
+}
+
+template <int IN, int OUT>
+struct HalfBasisSym
+{
+   static constexpr int H_IN = IN / 2;
+   static constexpr int H_OUT = OUT / 2;
+   static constexpr bool IN_ODD = (IN & 1) != 0;
+   static constexpr bool OUT_ODD = (OUT & 1) != 0;
+
+   real_t be[H_OUT > 0 ? H_OUT : 1][H_IN > 0 ? H_IN : 1];
+   real_t bo[H_OUT > 0 ? H_OUT : 1][H_IN > 0 ? H_IN : 1];
+   real_t mid_in[H_OUT > 0 ? H_OUT : 1];
+   real_t mid_out[H_IN > 0 ? H_IN : 1];
+   real_t mid_both;
+};
+
+template <int IN, int OUT, typename Fn>
+inline HalfBasisSym<IN, OUT> BuildHalfBasisSym(Fn &&entry)
+{
+   HalfBasisSym<IN, OUT> hb{};
+   constexpr int H_IN = HalfBasisSym<IN, OUT>::H_IN;
+   constexpr int H_OUT = HalfBasisSym<IN, OUT>::H_OUT;
+   constexpr bool IN_ODD = HalfBasisSym<IN, OUT>::IN_ODD;
+   constexpr bool OUT_ODD = HalfBasisSym<IN, OUT>::OUT_ODD;
+
+   if constexpr (H_OUT > 0 && H_IN > 0)
+   {
+      for (int q = 0; q < H_OUT; ++q)
+      {
+         for (int k = 0; k < H_IN; ++k)
+         {
+            const real_t a = entry(q, k);
+            const real_t c = entry(q, IN - 1 - k);
+            hb.be[q][k] = real_t(0.5) * (a + c);
+            hb.bo[q][k] = real_t(0.5) * (a - c);
+         }
+      }
+   }
+   if constexpr (IN_ODD && H_OUT > 0)
+   {
+      for (int q = 0; q < H_OUT; ++q)
+      {
+         hb.mid_in[q] = entry(q, H_IN);
+      }
+   }
+   if constexpr (OUT_ODD && H_IN > 0)
+   {
+      for (int k = 0; k < H_IN; ++k)
+      {
+         hb.mid_out[k] = entry(H_OUT, k);
+      }
+   }
+   if constexpr (IN_ODD && OUT_ODD)
+   {
+      hb.mid_both = entry(H_OUT, H_IN);
+   }
+   return hb;
+}
+
+template <int IN, int OUT, int V, bool ADD = false>
+inline void ContractVecSymEO(const HalfBasisSym<IN, OUT> &hb,
+                             const real_t *in,
+                             real_t *out)
+{
+   constexpr int H_IN = HalfBasisSym<IN, OUT>::H_IN;
+   constexpr int H_OUT = HalfBasisSym<IN, OUT>::H_OUT;
+   constexpr bool IN_ODD = HalfBasisSym<IN, OUT>::IN_ODD;
+   constexpr bool OUT_ODD = HalfBasisSym<IN, OUT>::OUT_ODD;
+
+   real_t xe[H_IN > 0 ? H_IN : 1][V];
+   real_t xo[H_IN > 0 ? H_IN : 1][V];
+   if constexpr (H_IN > 0)
+   {
+      for (int k = 0; k < H_IN; ++k)
+      {
+         const real_t *p0 = in + k * V;
+         const real_t *p1 = in + (IN - 1 - k) * V;
+         for (int v = 0; v < V; ++v)
+         {
+            xe[k][v] = p0[v] + p1[v];
+            xo[k][v] = p0[v] - p1[v];
+         }
+      }
+   }
+   if constexpr (H_OUT > 0)
+   {
+      for (int q = 0; q < H_OUT; ++q)
+      {
+         real_t ye[V];
+         real_t yo[V];
+         if constexpr (IN_ODD)
+         {
+            const real_t wm = hb.mid_in[q];
+            const real_t *pm = in + H_IN * V;
+            for (int v = 0; v < V; ++v)
+            {
+               ye[v] = wm * pm[v];
+               yo[v] = real_t(0.0);
+            }
+         }
+         else
+         {
+            for (int v = 0; v < V; ++v)
+            {
+               ye[v] = real_t(0.0);
+               yo[v] = real_t(0.0);
+            }
+         }
+         if constexpr (H_IN > 0)
+         {
+            for (int k = 0; k < H_IN; ++k)
+            {
+               const real_t we = hb.be[q][k];
+               const real_t wo = hb.bo[q][k];
+               for (int v = 0; v < V; ++v)
+               {
+                  ye[v] += we * xe[k][v];
+                  yo[v] += wo * xo[k][v];
+               }
+            }
+         }
+         real_t *o0 = out + q * V;
+         real_t *o1 = out + (OUT - 1 - q) * V;
+         for (int v = 0; v < V; ++v)
+         {
+            const real_t r0 = ye[v] + yo[v];
+            const real_t r1 = ye[v] - yo[v];
+            if constexpr (ADD)
+            {
+               o0[v] += r0;
+               o1[v] += r1;
+            }
+            else
+            {
+               o0[v] = r0;
+               o1[v] = r1;
+            }
+         }
+      }
+   }
+   if constexpr (OUT_ODD)
+   {
+      real_t yc[V];
+      if constexpr (IN_ODD)
+      {
+         const real_t wm = hb.mid_both;
+         const real_t *pm = in + H_IN * V;
+         for (int v = 0; v < V; ++v)
+         {
+            yc[v] = wm * pm[v];
+         }
+      }
+      else
+      {
+         for (int v = 0; v < V; ++v)
+         {
+            yc[v] = real_t(0.0);
+         }
+      }
+      if constexpr (H_IN > 0)
+      {
+         for (int k = 0; k < H_IN; ++k)
+         {
+            const real_t wm = hb.mid_out[k];
+            for (int v = 0; v < V; ++v)
+            {
+               yc[v] += wm * xe[k][v];
+            }
+         }
+      }
+      real_t *oc = out + H_OUT * V;
+      for (int v = 0; v < V; ++v)
+      {
+         if constexpr (ADD) { oc[v] += yc[v]; }
+         else { oc[v] = yc[v]; }
+      }
+   }
+}
+
+template <int IN, int OUT, int V, bool ADD = false>
+inline void ContractVecGen(const real_t (&m)[OUT][IN],
+                           const real_t *in,
+                           real_t *out)
+{
+   for (int q = 0; q < OUT; ++q)
+   {
+      real_t acc[V];
+      const real_t w0 = m[q][0];
+      for (int v = 0; v < V; ++v)
+      {
+         acc[v] = w0 * in[v];
+      }
+      for (int d = 1; d < IN; ++d)
+      {
+         const real_t wd = m[q][d];
+         const real_t *pd = in + d * V;
+         for (int v = 0; v < V; ++v)
+         {
+            acc[v] += wd * pd[v];
+         }
+      }
+      real_t *oq = out + q * V;
+      for (int v = 0; v < V; ++v)
+      {
+         if constexpr (ADD) { oq[v] += acc[v]; }
+         else { oq[v] = acc[v]; }
+      }
+   }
+}
+
+template <int T_D1D, int T_Q1D, bool ACCUMULATE>
+inline void ApplyElemMassEO(const int e,
+                            const HalfBasisSym<T_D1D, T_Q1D> &bf,
+                            const HalfBasisSym<T_Q1D, T_D1D> &bt,
+                            const real_t *d_,
+                            const real_t *x_,
+                            real_t *y_)
+{
+   constexpr int DD = T_D1D * T_D1D;
+   constexpr int QQ = T_Q1D * T_Q1D;
+   constexpr int DDD = DD * T_D1D;
+   constexpr int QQQ = QQ * T_Q1D;
+
+   const real_t *xe = x_ + static_cast<size_t>(e) * DDD;
+   const real_t *de = d_ + static_cast<size_t>(e) * QQQ;
+   real_t *ye = y_ + static_cast<size_t>(e) * DDD;
+
+   // Stage 1: Z-fwd (dz->qz) over V = D1D*D1D contiguous stride-1
+   real_t buf[T_Q1D][DD];
+   ContractVecSymEO<T_D1D, T_Q1D, DD, false>(bf, xe, &buf[0][0]);
+
+   // Stages 2-5: per qz slice (Y-fwd -> tr -> X-fwd -> D -> X-bwd -> tr -> Y-bwd)
+   for (int qz = 0; qz < T_Q1D; ++qz)
+   {
+      real_t sy[T_Q1D][T_D1D];
+      ContractVecSymEO<T_D1D, T_Q1D, T_D1D, false>(bf, buf[qz], &sy[0][0]);
+
+      real_t t1[T_D1D][T_Q1D];
+      for (int dx = 0; dx < T_D1D; ++dx)
+      {
+         for (int qy = 0; qy < T_Q1D; ++qy)
+         {
+            t1[dx][qy] = sy[qy][dx];
+         }
+      }
+
+      real_t sx[T_Q1D][T_Q1D];
+      ContractVecSymEO<T_D1D, T_Q1D, T_Q1D, false>(bf, &t1[0][0], &sx[0][0]);
+
+      const real_t *dz = de + qz * QQ;
+      for (int qx = 0; qx < T_Q1D; ++qx)
+      {
+         for (int qy = 0; qy < T_Q1D; ++qy)
+         {
+            sx[qx][qy] *= dz[qx + T_Q1D * qy];
+         }
+      }
+
+      real_t t2[T_D1D][T_Q1D];
+      ContractVecSymEO<T_Q1D, T_D1D, T_Q1D, false>(bt, &sx[0][0], &t2[0][0]);
+
+      real_t s3[T_Q1D][T_D1D];
+      for (int qy = 0; qy < T_Q1D; ++qy)
+      {
+         for (int dx = 0; dx < T_D1D; ++dx)
+         {
+            s3[qy][dx] = t2[dx][qy];
+         }
+      }
+
+      ContractVecSymEO<T_Q1D, T_D1D, T_D1D, false>(bt, &s3[0][0], buf[qz]);
+   }
+
+   // Stage 6: Z-bwd (qz->dz) over V = D1D*D1D contiguous, directly into ye
+   ContractVecSymEO<T_Q1D, T_D1D, DD, ACCUMULATE>(bt, &buf[0][0], ye);
+}
+
+template <int T_D1D, int T_Q1D, bool ACCUMULATE>
+inline void ApplyElemMassGen(const int e,
+                             const real_t (&B)[T_Q1D][T_D1D],
+                             const real_t (&Bt)[T_D1D][T_Q1D],
+                             const real_t *d_,
+                             const real_t *x_,
+                             real_t *y_)
+{
+   constexpr int DD = T_D1D * T_D1D;
+   constexpr int QQ = T_Q1D * T_Q1D;
+   constexpr int DDD = DD * T_D1D;
+   constexpr int QQQ = QQ * T_Q1D;
+
+   const real_t *xe = x_ + static_cast<size_t>(e) * DDD;
+   const real_t *de = d_ + static_cast<size_t>(e) * QQQ;
+   real_t *ye = y_ + static_cast<size_t>(e) * DDD;
+
+   real_t buf[T_Q1D][DD];
+   ContractVecGen<T_D1D, T_Q1D, DD, false>(B, xe, &buf[0][0]);
+
+   for (int qz = 0; qz < T_Q1D; ++qz)
+   {
+      real_t sy[T_Q1D][T_D1D];
+      ContractVecGen<T_D1D, T_Q1D, T_D1D, false>(B, buf[qz], &sy[0][0]);
+
+      real_t t1[T_D1D][T_Q1D];
+      for (int dx = 0; dx < T_D1D; ++dx)
+      {
+         for (int qy = 0; qy < T_Q1D; ++qy)
+         {
+            t1[dx][qy] = sy[qy][dx];
+         }
+      }
+
+      real_t sx[T_Q1D][T_Q1D];
+      ContractVecGen<T_D1D, T_Q1D, T_Q1D, false>(B, &t1[0][0], &sx[0][0]);
+
+      const real_t *dz = de + qz * QQ;
+      for (int qx = 0; qx < T_Q1D; ++qx)
+      {
+         for (int qy = 0; qy < T_Q1D; ++qy)
+         {
+            sx[qx][qy] *= dz[qx + T_Q1D * qy];
+         }
+      }
+
+      real_t t2[T_D1D][T_Q1D];
+      ContractVecGen<T_Q1D, T_D1D, T_Q1D, false>(Bt, &sx[0][0], &t2[0][0]);
+
+      real_t s3[T_Q1D][T_D1D];
+      for (int qy = 0; qy < T_Q1D; ++qy)
+      {
+         for (int dx = 0; dx < T_D1D; ++dx)
+         {
+            s3[qy][dx] = t2[dx][qy];
+         }
+      }
+
+      ContractVecGen<T_Q1D, T_D1D, T_D1D, false>(Bt, &s3[0][0], buf[qz]);
+   }
+
+   ContractVecGen<T_Q1D, T_D1D, DD, ACCUMULATE>(Bt, &buf[0][0], ye);
+}
+
+template <int T_D1D, int T_Q1D, bool ACCUMULATE = true>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline void HostPAMassApply3D_EO(const int NE,
+                                 const HalfBasisSym<T_D1D, T_Q1D> &bf,
+                                 const HalfBasisSym<T_Q1D, T_D1D> &bt,
+                                 const real_t *d_,
+                                 const real_t *x_,
+                                 real_t *y_)
+{
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(MFEM_DEVICE_COMPILE)
+   if constexpr (T_D1D == 4 && T_Q1D == 4)
+   {
+      using v4r = real_t __attribute__((vector_size(4 * sizeof(real_t))));
+      auto load4 = [](const real_t *p) -> v4r
+      {
+         v4r r;
+         std::memcpy(&r, p, sizeof(r));
+         return r;
+      };
+      auto store4 = [](real_t *p, v4r v)
+      {
+         if constexpr (ACCUMULATE)
+         {
+            v4r cur;
+            std::memcpy(&cur, p, sizeof(cur));
+            cur = cur + v;
+            std::memcpy(p, &cur, sizeof(cur));
+         }
+         else
+         {
+            std::memcpy(p, &v, sizeof(v));
+         }
+      };
+      auto splat4 = [](real_t s) -> v4r { return v4r{s, s, s, s}; };
+      auto tr4 = [](v4r a0, v4r a1, v4r a2, v4r a3,
+                    v4r &b0, v4r &b1, v4r &b2, v4r &b3)
+      {
+#if defined(__clang__)
+         v4r t0 = __builtin_shufflevector(a0, a1, 0, 4, 2, 6);
+         v4r t1 = __builtin_shufflevector(a0, a1, 1, 5, 3, 7);
+         v4r t2 = __builtin_shufflevector(a2, a3, 0, 4, 2, 6);
+         v4r t3 = __builtin_shufflevector(a2, a3, 1, 5, 3, 7);
+         b0 = __builtin_shufflevector(t0, t2, 0, 1, 4, 5);
+         b1 = __builtin_shufflevector(t1, t3, 0, 1, 4, 5);
+         b2 = __builtin_shufflevector(t0, t2, 2, 3, 6, 7);
+         b3 = __builtin_shufflevector(t1, t3, 2, 3, 6, 7);
+#else
+         using idx_t = std::conditional_t<sizeof(real_t) == 8, long long, int>;
+         using v4i = idx_t __attribute__((vector_size(4 * sizeof(idx_t))));
+         v4r t0 = __builtin_shuffle(a0, a1, v4i{0, 4, 2, 6});
+         v4r t1 = __builtin_shuffle(a0, a1, v4i{1, 5, 3, 7});
+         v4r t2 = __builtin_shuffle(a2, a3, v4i{0, 4, 2, 6});
+         v4r t3 = __builtin_shuffle(a2, a3, v4i{1, 5, 3, 7});
+         b0 = __builtin_shuffle(t0, t2, v4i{0, 1, 4, 5});
+         b1 = __builtin_shuffle(t1, t3, v4i{0, 1, 4, 5});
+         b2 = __builtin_shuffle(t0, t2, v4i{2, 3, 6, 7});
+         b3 = __builtin_shuffle(t1, t3, v4i{2, 3, 6, 7});
+#endif
+      };
+      struct EO4V { v4r e00, e01, e10, e11, o00, o01, o10, o11; };
+      const EO4V vf =
+      {
+         splat4(bf.be[0][0]), splat4(bf.be[0][1]),
+         splat4(bf.be[1][0]), splat4(bf.be[1][1]),
+         splat4(bf.bo[0][0]), splat4(bf.bo[0][1]),
+         splat4(bf.bo[1][0]), splat4(bf.bo[1][1])
+      };
+      const EO4V vt =
+      {
+         splat4(bt.be[0][0]), splat4(bt.be[0][1]),
+         splat4(bt.be[1][0]), splat4(bt.be[1][1]),
+         splat4(bt.bo[0][0]), splat4(bt.bo[0][1]),
+         splat4(bt.bo[1][0]), splat4(bt.bo[1][1])
+      };
+      auto eo4 = [](const EO4V &m, v4r x0, v4r x1, v4r x2, v4r x3,
+                    v4r &y0, v4r &y1, v4r &y2, v4r &y3)
+      {
+         v4r xe0 = x0 + x3, xo0 = x0 - x3;
+         v4r xe1 = x1 + x2, xo1 = x1 - x2;
+         v4r ye0 = xe0 * m.e00 + xe1 * m.e01;
+         v4r yo0 = xo0 * m.o00 + xo1 * m.o01;
+         v4r ye1 = xe0 * m.e10 + xe1 * m.e11;
+         v4r yo1 = xo0 * m.o10 + xo1 * m.o11;
+         y0 = ye0 + yo0;
+         y1 = ye1 + yo1;
+         y2 = ye1 - yo1;
+         y3 = ye0 - yo0;
+      };
+      auto run_elem = [&](int e)
+      {
+         const real_t *xe = x_ + static_cast<size_t>(e) * 64;
+         const real_t *de = d_ + static_cast<size_t>(e) * 64;
+         real_t *ye = y_ + static_cast<size_t>(e) * 64;
+         v4r buf[16];
+         for (int dz = 0; dz < 4; ++dz)
+         {
+            const real_t *xz = xe + dz * 16;
+            v4r c0, c1, c2, c3, s0, s1, s2, s3, r0, r1, r2, r3;
+            tr4(load4(xz), load4(xz + 4), load4(xz + 8), load4(xz + 12),
+                c0, c1, c2, c3);
+            eo4(vf, c0, c1, c2, c3, s0, s1, s2, s3);
+            tr4(s0, s1, s2, s3, r0, r1, r2, r3);
+            eo4(vf, r0, r1, r2, r3,
+                buf[dz * 4], buf[dz * 4 + 1], buf[dz * 4 + 2], buf[dz * 4 + 3]);
+         }
+         for (int qy = 0; qy < 4; ++qy)
+         {
+            v4r f0, f1, f2, f3;
+            eo4(vf, buf[qy], buf[4 + qy], buf[8 + qy], buf[12 + qy],
+                f0, f1, f2, f3);
+            const int q4 = qy * 4;
+            f0 = f0 * load4(de + q4);
+            f1 = f1 * load4(de + 16 + q4);
+            f2 = f2 * load4(de + 32 + q4);
+            f3 = f3 * load4(de + 48 + q4);
+            eo4(vt, f0, f1, f2, f3,
+                buf[qy], buf[4 + qy], buf[8 + qy], buf[12 + qy]);
+         }
+         for (int dz = 0; dz < 4; ++dz)
+         {
+            v4r y0, y1, y2, y3, c0, c1, c2, c3, o0, o1, o2, o3, r0, r1, r2, r3;
+            eo4(vt, buf[dz * 4], buf[dz * 4 + 1],
+                buf[dz * 4 + 2], buf[dz * 4 + 3], y0, y1, y2, y3);
+            tr4(y0, y1, y2, y3, c0, c1, c2, c3);
+            eo4(vt, c0, c1, c2, c3, o0, o1, o2, o3);
+            tr4(o0, o1, o2, o3, r0, r1, r2, r3);
+            real_t *yz = ye + dz * 16;
+            store4(yz, r0);
+            store4(yz + 4, r1);
+            store4(yz + 8, r2);
+            store4(yz + 12, r3);
+         }
+      };
+#if defined(MFEM_USE_OPENMP) || defined(MFEM_USE_RAJA)
+      if (Device::Allows(Backend::OMP_MASK | Backend::RAJA_CPU))
+      {
+         ForallWrap<1>(true, NE, [=] MFEM_HOST_DEVICE (int) {}, run_elem);
+         return;
+      }
+#endif
+      for (int e = 0; e < NE; ++e) { run_elem(e); }
+      return;
+   }
+#endif
+#if defined(MFEM_USE_OPENMP) || defined(MFEM_USE_RAJA)
+   if (Device::Allows(Backend::OMP_MASK | Backend::RAJA_CPU))
+   {
+      ForallWrap<1>(true, NE, [=] MFEM_HOST_DEVICE (int) {},
+                    [=, &bf, &bt](int e)
+      {
+         ApplyElemMassEO<T_D1D, T_Q1D, ACCUMULATE>(e, bf, bt, d_, x_, y_);
+      });
+      return;
+   }
+#endif
+   for (int e = 0; e < NE; ++e)
+   {
+      ApplyElemMassEO<T_D1D, T_Q1D, ACCUMULATE>(e, bf, bt, d_, x_, y_);
+   }
+}
+
+template <int T_D1D, int T_Q1D, bool ACCUMULATE = true>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline void HostPAMassApply3D_Gen(const int NE,
+                                  const real_t (&B)[T_Q1D][T_D1D],
+                                  const real_t (&Bt)[T_D1D][T_Q1D],
+                                  const real_t *d_,
+                                  const real_t *x_,
+                                  real_t *y_)
+{
+#if defined(MFEM_USE_OPENMP) || defined(MFEM_USE_RAJA)
+   if (Device::Allows(Backend::OMP_MASK | Backend::RAJA_CPU))
+   {
+      ForallWrap<1>(true, NE, [=] MFEM_HOST_DEVICE (int) {},
+                    [=, &B, &Bt](int e)
+      {
+         ApplyElemMassGen<T_D1D, T_Q1D, ACCUMULATE>(e, B, Bt, d_, x_, y_);
+      });
+      return;
+   }
+#endif
+   for (int e = 0; e < NE; ++e)
+   {
+      ApplyElemMassGen<T_D1D, T_Q1D, ACCUMULATE>(e, B, Bt, d_, x_, y_);
+   }
+}
+
+template <int T_D1D, int T_Q1D, bool ACCUMULATE = true>
+inline void HostPAMassApply3D(const int NE,
+                              const real_t *b_,
+                              const real_t *d_,
+                              const real_t *x_,
+                              real_t *y_)
+{
+   if (NE <= 0) { return; }
+   if (IsCentrosymmetric<T_D1D, T_Q1D>(b_))
+   {
+      const auto bf = BuildHalfBasisSym<T_D1D, T_Q1D>(
+                         [b_](int q, int d) { return b_[q + T_Q1D * d]; });
+      const auto bt = BuildHalfBasisSym<T_Q1D, T_D1D>(
+                         [b_](int d, int q) { return b_[q + T_Q1D * d]; });
+      HostPAMassApply3D_EO<T_D1D, T_Q1D, ACCUMULATE>(NE, bf, bt, d_, x_, y_);
+   }
+   else
+   {
+      real_t B[T_Q1D][T_D1D];
+      real_t Bt[T_D1D][T_Q1D];
+      for (int d = 0; d < T_D1D; ++d)
+      {
+         for (int q = 0; q < T_Q1D; ++q)
+         {
+            const real_t v = b_[q + T_Q1D * d];
+            B[q][d] = v;
+            Bt[d][q] = v;
+         }
+      }
+      HostPAMassApply3D_Gen<T_D1D, T_Q1D, ACCUMULATE>(NE, B, Bt, d_, x_, y_);
+   }
+}
+
+} // namespace pa_mass_host
+
 // Shared memory PA Mass Apply 3D kernel
 template<int T_D1D = 0, int T_Q1D = 0, int TBATCH=1>
 inline void SmemPAMassApply3D(const int NE,
@@ -1149,6 +1740,12 @@ inline void SmemPAMassApply3D(const int NE,
    const auto d = d_.Read();
    const auto x = x_.Read();
    auto y = y_.ReadWrite();
+   if (!Device::Allows(Backend::DEVICE_MASK))
+   {
+      internal::pa_mass_host::HostPAMassApply3D<T_D1D, T_Q1D, true>(
+         NE, b, d, x, y);
+      return;
+   }
    mfem::forall_2D_batch<T_Q1D * T_Q1D * TBATCH>(NE, Q1D, Q1D, TBATCH,
                                                  [=] MFEM_HOST_DEVICE(int e)
    {

@@ -1043,3 +1043,99 @@ TEST_CASE("Dispatch Map Specializations")
    REQUIRE_FALSE(QI::EvalKernels::GetDispatchTable().empty());
    REQUIRE_FALSE(QI::CollocatedGradKernels::GetDispatchTable().empty());
 }
+
+TEST_CASE("PA 3D Host Sum-Factorization Paths", "[PartialAssembly]")
+{
+   // Covers 3D Q=P+1 host specializations (D1D=Q1D=4 vectorized EO, D1D=Q1D=3
+   // odd-order EO, asymmetric-quadrature general fallback) for Mass and both
+   // symmetric and non-symmetric matrix-coefficient Diffusion against Full
+   // Assembly.
+   Mesh mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+
+   DenseMatrix asym_mat(3, 3);
+   asym_mat(0, 0) = 2.1; asym_mat(0, 1) = 0.35; asym_mat(0, 2) = -0.15;
+   asym_mat(1, 0) = -0.25; asym_mat(1, 1) = 1.8; asym_mat(1, 2) = 0.4;
+   asym_mat(2, 0) = 0.3; asym_mat(2, 1) = -0.2; asym_mat(2, 2) = 2.4;
+   ConstantCoefficient sc_coeff(1.3);
+   MatrixConstantCoefficient nonsym_coeff(asym_mat);
+
+   auto check_mass = [&](FiniteElementSpace &fes, const IntegrationRule *ir)
+   {
+      GridFunction x(&fes), y_fa(&fes), y_pa(&fes);
+      x.Randomize(17);
+      BilinearForm blf_fa(&fes), blf_pa(&fes);
+      blf_fa.AddDomainIntegrator(new MassIntegrator(sc_coeff, ir));
+      blf_fa.Assemble();
+      blf_fa.Finalize();
+      blf_fa.Mult(x, y_fa);
+
+      blf_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      blf_pa.AddDomainIntegrator(new MassIntegrator(sc_coeff, ir));
+      blf_pa.Assemble();
+      blf_pa.Mult(x, y_pa);
+
+      y_fa -= y_pa;
+      REQUIRE(y_fa.Normlinf() == MFEM_Approx(0.0, 1e-11));
+   };
+
+   auto check_diff = [&](FiniteElementSpace &fes, const IntegrationRule *ir,
+                         bool nonsym)
+   {
+      GridFunction x(&fes), y_fa(&fes), y_pa(&fes);
+      x.Randomize(29);
+      BilinearForm blf_fa(&fes), blf_pa(&fes);
+      if (nonsym)
+      {
+         blf_fa.AddDomainIntegrator(new DiffusionIntegrator(nonsym_coeff, ir));
+         blf_pa.AddDomainIntegrator(new DiffusionIntegrator(nonsym_coeff, ir));
+      }
+      else
+      {
+         blf_fa.AddDomainIntegrator(new DiffusionIntegrator(sc_coeff, ir));
+         blf_pa.AddDomainIntegrator(new DiffusionIntegrator(sc_coeff, ir));
+      }
+      blf_fa.Assemble();
+      blf_fa.Finalize();
+      blf_fa.Mult(x, y_fa);
+
+      blf_pa.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+      blf_pa.Assemble();
+      blf_pa.Mult(x, y_pa);
+
+      y_fa -= y_pa;
+      REQUIRE(y_fa.Normlinf() == MFEM_Approx(0.0, 1e-11));
+   };
+
+   // Case 1: order=3, Q1D=4 (D1D=4, Q1D=4) - centrosymmetric 4-wide EO path
+   {
+      H1_FECollection fec(3, 3);
+      FiniteElementSpace fes(&mesh, &fec);
+      const IntegrationRule &ir4 = IntRules.Get(Geometry::CUBE, 6);
+      REQUIRE(ir4.GetNPoints() == 64);
+      check_mass(fes, &ir4);
+      check_diff(fes, &ir4, false);
+      check_diff(fes, &ir4, true);
+
+      // Asymmetric 1D quadrature points -> forces non-centrosymmetric fallback
+      IntegrationRule ir1d_asym(4);
+      ir1d_asym.IntPoint(0).Set1w(0.05, 0.20);
+      ir1d_asym.IntPoint(1).Set1w(0.31, 0.30);
+      ir1d_asym.IntPoint(2).Set1w(0.62, 0.25);
+      ir1d_asym.IntPoint(3).Set1w(0.91, 0.25);
+      IntegrationRule ir3d_asym(ir1d_asym, ir1d_asym, ir1d_asym);
+      check_mass(fes, &ir3d_asym);
+      check_diff(fes, &ir3d_asym, false);
+      check_diff(fes, &ir3d_asym, true);
+   }
+
+   // Case 2: order=2, Q1D=3 (D1D=3, Q1D=3) - odd-order general EO path
+   {
+      H1_FECollection fec(2, 3);
+      FiniteElementSpace fes(&mesh, &fec);
+      const IntegrationRule &ir3 = IntRules.Get(Geometry::CUBE, 4);
+      REQUIRE(ir3.GetNPoints() == 27);
+      check_mass(fes, &ir3);
+      check_diff(fes, &ir3, false);
+      check_diff(fes, &ir3, true);
+   }
+}
